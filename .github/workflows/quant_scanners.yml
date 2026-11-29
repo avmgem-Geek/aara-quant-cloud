@@ -1,0 +1,51 @@
+name: AaraQuant Separate Strategy Scanners
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Runs every 5 minutes during NSE market hours (09:15 to 15:30 IST), Mon-Fri
+    - cron: "*/5 3-10 * * 1-5"
+
+permissions:
+  contents: write
+
+jobs:
+  argon-d35-scanner:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install requests
+      - name: Run Argon D35 Scanner
+        env:
+          UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: python argon_scanner.py
+      - name: Save Argon Alert State
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add argon_state.json || true
+          git diff --staged --quiet || (git commit -m "Update argon state" && git push)
+
+  gjr2-breakout-scanner:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install requests numpy
+      - name: Run GJR2 Breakout Scanner
+        env:
+          UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: python gjr_scanner.py
+      - name: Save GJR2 Alert State
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add gjr_state.json || true
+          git diff --staged --quiet || (git commit -m "Update gjr state" && git push)
