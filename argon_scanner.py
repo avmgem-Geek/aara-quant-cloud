@@ -20,7 +20,7 @@ HEADERS = {
 }
 
 # ==============================================================================
-# 1. DUAL ALERT SENDER (NTFY + TELEGRAM) & STATE DEDUPLICATION
+# 1. DUAL ALERT SENDER (NTFY + TELEGRAM) & PERSISTENT STATE
 # ==============================================================================
 
 def load_state(today_str: str) -> dict:
@@ -78,7 +78,7 @@ def send_argon_alert(state: dict, alert_key: str, message: str, priority: str = 
         save_state(state)
 
 # ==============================================================================
-# 2. UPSTOX AUTO-CALCULATION (HOLIDAYS, EXPIRY, T-1 & 10:00 AM ANCHOR SPOT)
+# 2. UPSTOX EXPIRY, NSE HOLIDAYS & 28-DAY CYCLE ENGINE
 # ==============================================================================
 
 def get_nse_holidays() -> set[date]:
@@ -100,13 +100,14 @@ def prev_trading_day(d: date, holidays: set[date]) -> date:
         cur -= timedelta(days=1)
     return cur
 
-def next_trading_day(d: date, holidays: set[date]) -> date:
-    cur = d + timedelta(days=1)
+def next_or_same_trading_day(d: date, holidays: set[date]) -> date:
+    cur = d
     while cur.weekday() >= 5 or cur in holidays:
         cur += timedelta(days=1)
     return cur
 
-def get_monthly_expiries(today: date, holidays: set[date]):
+def get_active_monthly_expiries(today: date, holidays: set[date]):
+    """Scans non-expired Nifty contracts on Upstox and returns (Current Monthly, Next Monthly)."""
     r = requests.get(
         f"{BASE_URL}/v2/option/contract",
         headers=HEADERS,
@@ -116,36 +117,35 @@ def get_monthly_expiries(today: date, holidays: set[date]):
     r.raise_for_status()
     contracts = r.json().get("data", [])
 
-    all_expiries = sorted({date.fromisoformat(c["expiry"]) for c in contracts if c.get("expiry")})
-    weekly_false = sorted({date.fromisoformat(c["expiry"]) for c in contracts if c.get("expiry") and c.get("weekly") is False})
+    valid_expiries = sorted({
+        date.fromisoformat(c["expiry"])
+        for c in contracts
+        if c.get("expiry") and date.fromisoformat(c["expiry"]) >= today
+    })
+
+    weekly_false = sorted({
+        date.fromisoformat(c["expiry"])
+        for c in contracts
+        if c.get("expiry") and date.fromisoformat(c["expiry"]) >= today and c.get("weekly") is False
+    })
 
     if weekly_false:
         monthly_list = weekly_false
     else:
         by_ym = {}
-        for exp in all_expiries:
+        for exp in valid_expiries:
             by_ym[(exp.year, exp.month)] = exp
         monthly_list = sorted(by_ym.values())
 
-    active_monthly = None
-    prev_monthly = None
+    cur_idx = 0
     for idx, m_exp in enumerate(monthly_list):
         if today <= prev_trading_day(m_exp, holidays):
-            active_monthly = m_exp
-            if idx > 0:
-                prev_monthly = monthly_list[idx - 1]
+            cur_idx = idx
             break
 
-    if active_monthly is None:
-        active_monthly = monthly_list[-1]
-
-    if prev_monthly is None:
-        approx_prev = active_monthly - timedelta(days=28)
-        while approx_prev.weekday() >= 5 or approx_prev in holidays:
-            approx_prev -= timedelta(days=1)
-        prev_monthly = approx_prev
-
-    return prev_monthly, active_monthly
+    cur_monthly = monthly_list[cur_idx]
+    next_monthly = monthly_list[cur_idx + 1] if (cur_idx + 1) < len(monthly_list) else (cur_monthly + timedelta(days=28))
+    return cur_monthly, next_monthly
 
 def fetch_1m_candles(target_day: date, today: date) -> list:
     encoded_key = "NSE_INDEX%7CNifty%2050"
@@ -178,9 +178,80 @@ def analyze_day_candles(candles: list):
             min_lo = min(min_lo, lo)
     return anchor_px, max_hi, min_lo, latest_px
 
-def resolve_argon_state(prev_monthly: date, active_monthly: date, today: date, holidays: set[date]) -> dict:
-    t1_exit = prev_trading_day(active_monthly, holidays)
-    cycle_start = next_trading_day(prev_monthly, holidays)
+def round_100(val: float) -> int:
+    return int(round(val / 100.0) * 100)
+
+def build_textbook_message(
+    label: str,
+    start_day: date,
+    cur_monthly: date,
+    next_monthly: date,
+    t1_exit: date,
+    raw_spot: float,
+    anchor: int,
+    day_num: int,
+    is_w2_redeploy: bool,
+) -> str:
+    ce_sell_3 = round_100(anchor * 1.03)
+    pe_sell_3 = round_100(anchor * 0.97)
+    ce_buy_5 = round_100(anchor * 1.05)
+    pe_buy_5 = round_100(anchor * 0.95)
+
+    trig_up_375 = round_100(anchor * 1.0375)
+    trig_dn_375 = round_100(anchor * 0.9625)
+    cal_up_45 = round_100(anchor * 1.045)
+    cal_dn_45 = round_100(anchor * 0.955)
+
+    lines = [
+        f"*{label}*",
+        f"Trade Start: {start_day.strftime('%d.%m.%Y')} (Day {day_num}) | T-1 Exit: {t1_exit.strftime('%d.%m.%Y')}",
+        f"Sell Expiry (Current): {cur_monthly.strftime('%d.%m.%Y')}",
+        f"Buy Expiry (Next): {next_monthly.strftime('%d.%m.%Y')}",
+        f"10:00 AM Spot: {raw_spot:.2f} | Rounded Anchor: *{anchor}*",
+        "",
+        "*1. ENTRY LEGS (DIAGONAL)*",
+        f"• SELL 3.0%: *{ce_sell_3} CE* & *{pe_sell_3} PE* ({cur_monthly.strftime('%d-%b')})",
+        f"• BUY 5.0%: *{ce_buy_5} CE* & *{pe_buy_5} PE* ({next_monthly.strftime('%d-%b')})",
+    ]
+
+    if not is_w2_redeploy:
+        lines.extend([
+            "",
+            "*2. WEEK-1 MANDATORY BREACH & EXIT (3.00%)*",
+            f"• 3.00% Breach Levels: Up {anchor * 1.03:.1f} (*{ce_sell_3} CE*) | Down {anchor * 0.97:.1f} (*{pe_sell_3} PE*)",
+            "  (If W1 hits 3.00% -> Mandatory Exit & Redeploy fresh W2 Textbook)",
+            "",
+            "*3. W2-W4 ADJUSTMENT ROADMAP (ON 3.75% BREACH)*",
+            f"• 3.75% Breach Spot: Up {anchor * 1.0375:.1f} (*{trig_up_375} CE*) | Down {anchor * 0.9625:.1f} (*{trig_dn_375} PE*)",
+            f"• Instant 4.50% True Calendar: *{cal_up_45} CE* (Up) / *{cal_dn_45} PE* (Down)",
+        ])
+    else:
+        lines.extend([
+            "",
+            "*2. W2-W4 3.75% BREACH & 4.50% TRUE CALENDAR LEGS*",
+            f"• 3.75% Breach Spot: Up {anchor * 1.0375:.1f} (*{trig_up_375} CE*) | Down {anchor * 0.9625:.1f} (*{trig_dn_375} PE*)",
+            f"• Instant 4.50% True Calendar: *{cal_up_45} CE* (Up) / *{cal_dn_45} PE* (Down)",
+        ])
+
+    return "\n".join(lines)
+
+def resolve_argon_cycle(cur_monthly: date, next_monthly: date, today: date, holidays: set[date]) -> dict:
+    """
+    Trade Start Day is 27 calendar days (4 trading weeks: Wed -> Tue) before Current Monthly Expiry
+    (e.g., Expiry 29.12.2026 -> Trade Start 02.12.2026, Exit T-1 28.12.2026), always a 28-day inclusive cycle.
+    """
+    t1_exit = prev_trading_day(cur_monthly, holidays)
+    raw_start = cur_monthly - timedelta(days=27)
+    cycle_start = next_or_same_trading_day(raw_start, holidays)
+
+    if today < cycle_start:
+        return {
+            "active": False,
+            "cycle_start": cycle_start,
+            "cur_monthly": cur_monthly,
+            "next_monthly": next_monthly,
+            "t1_exit": t1_exit,
+        }
 
     trading_days = []
     cur = cycle_start
@@ -188,13 +259,13 @@ def resolve_argon_state(prev_monthly: date, active_monthly: date, today: date, h
         if cur.weekday() < 5 and cur not in holidays:
             trading_days.append(cur)
         cur += timedelta(days=1)
-    if not trading_days:
-        trading_days = [today]
 
     start_day = trading_days[0]
+    raw_10am = None
     anchor_spot = None
     day_num = 0
     latest_spot = None
+    is_w2_redeploy = False
 
     for d in trading_days:
         candles = fetch_1m_candles(d, today)
@@ -207,7 +278,8 @@ def resolve_argon_state(prev_monthly: date, active_monthly: date, today: date, h
         if anchor_spot is None:
             if px_10am is not None:
                 start_day = d
-                anchor_spot = round(px_10am / 100.0) * 100.0
+                raw_10am = px_10am
+                anchor_spot = round_100(px_10am)
                 day_num = 1
             else:
                 start_day = d
@@ -216,20 +288,27 @@ def resolve_argon_state(prev_monthly: date, active_monthly: date, today: date, h
         else:
             day_num += 1
 
-        if d < today and anchor_spot is not None and day_num <= 5:
-            up_hit = ((max_hi - anchor_spot) / anchor_spot) * 100.0 >= 3.00
-            dn_hit = ((anchor_spot - min_lo) / anchor_spot) * 100.0 >= 3.00
-            if up_hit or dn_hit:
+        # Week 1 (Days 1..5): 3.00% breach triggers mandatory exit & fresh W2 redeployment next trading day
+        if not is_w2_redeploy and anchor_spot is not None and day_num <= 5:
+            up_300 = ((max_hi - anchor_spot) / anchor_spot) * 100.0 >= 3.00
+            dn_300 = ((anchor_spot - min_lo) / anchor_spot) * 100.0 >= 3.00
+            if (up_300 or dn_300) and d < today:
                 anchor_spot = None
+                raw_10am = None
                 day_num = 0
+                is_w2_redeploy = True
 
     return {
+        "active": True,
         "start_day": start_day,
-        "expiry_day": active_monthly,
+        "cur_monthly": cur_monthly,
+        "next_monthly": next_monthly,
         "t1_exit": t1_exit,
+        "raw_10am": raw_10am,
         "anchor_spot": anchor_spot,
         "day_num": day_num,
-        "is_week1": day_num <= 5,
+        "is_w1": (not is_w2_redeploy) and (day_num <= 5),
+        "is_w2_redeploy": is_w2_redeploy,
         "latest_spot": latest_spot,
     }
 
@@ -247,12 +326,16 @@ def run_argon():
         print("Market closed (weekend/holiday).")
         return
     if cur_t < dtime(9, 15) or cur_t > dtime(15, 32):
-        print("Outside market hours (09:15 - 15:30 IST).")
+        print("Outside NSE market hours (09:15 - 15:30 IST).")
         return
 
     state = load_state(today.isoformat())
-    prev_m, active_m = get_monthly_expiries(today, holidays)
-    info = resolve_argon_state(prev_m, active_m, today, holidays)
+    cur_monthly, next_monthly = get_active_monthly_expiries(today, holidays)
+    info = resolve_argon_cycle(cur_monthly, next_monthly, today, holidays)
+
+    if not info["active"]:
+        print(f"Waiting for 28-day cycle start on {info['cycle_start']} (Expiry: {cur_monthly}).")
+        return
 
     anchor = info["anchor_spot"]
     spot = info["latest_spot"]
@@ -260,53 +343,69 @@ def run_argon():
         print("Waiting for 10:00 AM IST Anchor Spot lock.")
         return
 
-    if cur_t >= dtime(10, 0):
-        ce_short = int(round((anchor * 1.03) / 100.0) * 100)
-        pe_short = int(round((anchor * 0.97) / 100.0) * 100)
-        ce_wing = int(round((anchor * 1.05) / 100.0) * 100)
-        pe_wing = int(round((anchor * 0.95) / 100.0) * 100)
-        cal_up = int(round((anchor * 1.045) / 100.0) * 100)
-        cal_dn = int(round((anchor * 0.955) / 100.0) * 100)
-        phase = "Week 1 (3.00% Cut)" if info["is_week1"] else "Week 2+ (4.5% Calendar)"
-
-        msg = (
-            f"Trade Start: {info['start_day']} (Day {info['day_num']} | {phase})\n"
-            f"Expiry: {info['expiry_day']} | T-1 Exit: {info['t1_exit']}\n"
-            f"Anchor Spot: {anchor:.0f} | Live Spot: {spot:.1f}\n"
-            f"Primary Legs: Sell {ce_short} CE & {pe_short} PE | Buy {ce_wing} CE & {pe_wing} PE\n"
-            f"4.5% Cal Levels: {cal_up} CE (Up) / {cal_dn} PE (Down)"
+    # 1. COMPLETE TEXTBOOK ALERT AT 10:00 AM ON ENTRY DAY (OR FRESH W2 REDEPLOY DAY)
+    if info["day_num"] == 1 and cur_t >= dtime(10, 0):
+        tb_label = (
+            "WEEK-2 REDEPLOYMENT TEXTBOOK (FRESH ANCHOR)"
+            if info["is_w2_redeploy"]
+            else "ARGON D35 ENTRY TEXTBOOK (28-DAY CYCLE)"
         )
-        send_argon_alert(state, "DAILY_LEVELS", msg, priority="default", tags="compass")
+        tb_key = "W2_REDEPLOY_TEXTBOOK" if info["is_w2_redeploy"] else "W1_ENTRY_TEXTBOOK"
+        tb_msg = build_textbook_message(
+            label=tb_label,
+            start_day=info["start_day"],
+            cur_monthly=info["cur_monthly"],
+            next_monthly=info["next_monthly"],
+            t1_exit=info["t1_exit"],
+            raw_spot=info["raw_10am"],
+            anchor=anchor,
+            day_num=info["day_num"],
+            is_w2_redeploy=info["is_w2_redeploy"],
+        )
+        send_argon_alert(state, tb_key, tb_msg, priority="high", tags="book")
 
+    # 2. INTRADAY BREACH & ADJUSTMENT MONITORING (AFTER 09:20 IST)
     move_pct = ((spot - anchor) / anchor) * 100.0
     abs_move = abs(move_pct)
     side = "UPSIDE (CE)" if move_pct > 0 else "DOWNSIDE (PE)"
 
     if cur_t >= dtime(9, 20):
-        if info["is_week1"] and abs_move >= 3.00:
-            msg = (
-                f"WEEK-1 3.00% BREACH!\n"
-                f"Spot: {spot:.1f} ({move_pct:+.2f}% from Anchor {anchor:.0f}) [{side}]\n"
-                f"Action: Close all 4 Argon legs now & redeploy fresh 3%/5% tomorrow at 10:00 AM."
-            )
-            send_argon_alert(state, "W1_3PCT_CUT", msg, priority="urgent", tags="rotating_light")
+        if info["is_w1"]:
+            # Week 1: Mandatory Exit at 3.00% Breach
+            if abs_move >= 3.00:
+                msg = (
+                    f"WEEK-1 3.00% BREACH — MANDATORY EXIT!\n"
+                    f"Live Spot: {spot:.1f} ({move_pct:+.2f}% from Anchor {anchor}) [{side}]\n"
+                    f"Action: Close all 4 Argon legs immediately. Fresh Week-2 Textbook will generate at 10:00 AM on redeployment."
+                )
+                send_argon_alert(state, "W1_MANDATORY_EXIT_300", msg, priority="urgent", tags="rotating_light")
 
-        if not info["is_week1"] and abs_move >= 3.00:
-            cal_stk = int(round((anchor * (1.045 if move_pct > 0 else 0.955)) / 100.0) * 100)
-            opt_type = "CE" if move_pct > 0 else "PE"
-            msg = (
-                f"4.5% TRUE CALENDAR TRIGGER!\n"
-                f"Spot: {spot:.1f} ({move_pct:+.2f}% from Anchor {anchor:.0f})\n"
-                f"Action: Sell {cal_stk} {opt_type} ({info['expiry_day']}) & Buy {cal_stk} {opt_type} (Next Month)."
-            )
-            send_argon_alert(state, "W2_CALENDAR_45", msg, priority="urgent", tags="shield")
+        else:
+            # Weeks 2, 3 & 4: Immediate 3.75% Breach -> Adjust Breached Side & Initiate Fresh 4.50% True Calendar
+            if abs_move >= 3.75:
+                opt_type = "CE" if move_pct > 0 else "PE"
+                breached_3pct_stk = round_100(anchor * (1.03 if move_pct > 0 else 0.97))
+                cal_45_stk = round_100(anchor * (1.045 if move_pct > 0 else 0.955))
+                cur_exp_str = info["cur_monthly"].strftime("%d-%b")
+                nxt_exp_str = info["next_monthly"].strftime("%d-%b")
 
+                msg = (
+                    f"W2-W4 3.75% BREACH — ADJUST & INITIATE 4.50% TRUE CALENDAR!\n"
+                    f"Live Spot: {spot:.1f} ({move_pct:+.2f}% from Anchor {anchor}) [{side}]\n"
+                    f"1. Adjust Breached 3.0% Leg: *{breached_3pct_stk} {opt_type}* ({cur_exp_str})\n"
+                    f"2. Initiate Fresh 4.50% True Calendar Now:\n"
+                    f"   • SELL *{cal_45_stk} {opt_type}* ({cur_exp_str})\n"
+                    f"   • BUY *{cal_45_stk} {opt_type}* ({nxt_exp_str})"
+                )
+                send_argon_alert(state, "W2_BREACH_375_CAL45", msg, priority="urgent", tags="shield")
+
+    # 3. MANDATORY T-1 SQUARE-OFF ALERT
     if today == info["t1_exit"] and cur_t >= dtime(14, 45):
         msg = (
-            f"MANDATORY T-1 SQUARE-OFF TODAY!\n"
-            f"Expiry is tomorrow ({info['expiry_day']}). Close all Argon & Calendar legs between 15:10 - 15:25 IST."
+            f"MANDATORY T-1 EXIT TODAY ({info['t1_exit'].strftime('%d.%m.%Y')})!\n"
+            f"Expiry is tomorrow ({info['cur_monthly'].strftime('%d.%m.%Y')}). Square off all open Argon legs between 15:10 - 15:25 IST."
         )
-        send_argon_alert(state, "T1_EXIT_CLOSE", msg, priority="urgent", tags="alarm_clock")
+        send_argon_alert(state, "T1_MANDATORY_EXIT", msg, priority="urgent", tags="alarm_clock")
 
 if __name__ == "__main__":
     run_argon()
