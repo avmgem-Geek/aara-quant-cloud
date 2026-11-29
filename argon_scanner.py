@@ -10,6 +10,8 @@ NIFTY_KEY = "NSE_INDEX|Nifty 50"
 
 UPSTOX_TOKEN = os.environ["UPSTOX_ACCESS_TOKEN"].strip()
 NTFY_TOPIC = os.environ["NTFY_TOPIC"].strip()
+TG_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TG_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 STATE_FILE = "argon_state.json"
 
 HEADERS = {
@@ -18,7 +20,7 @@ HEADERS = {
 }
 
 # ==============================================================================
-# 1. ALERT SENDER (TITLE = "ARGON D35") & STATE DEDUPLICATION
+# 1. DUAL ALERT SENDER (NTFY + TELEGRAM) & STATE DEDUPLICATION
 # ==============================================================================
 
 def load_state(today_str: str) -> dict:
@@ -36,23 +38,42 @@ def save_state(state: dict):
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(state, f, indent=2)
 
+def send_telegram(title: str, message: str):
+    if not TG_BOT_TOKEN or not TG_CHAT_ID:
+        return
+    url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": TG_CHAT_ID,
+        "text": f"*{title}*\n{message}",
+        "parse_mode": "Markdown",
+    }
+    try:
+        r = requests.post(url, json=payload, timeout=15)
+        print(f"[ARGON D35] Telegram status={r.status_code}")
+    except Exception as e:
+        print(f"[ARGON D35] Telegram error: {e}")
+
 def send_argon_alert(state: dict, alert_key: str, message: str, priority: str = "high", tags: str = "shield"):
     if alert_key in state["sent"]:
         print(f"[ARGON D35] Already sent today: {alert_key}")
         return
-    url = f"https://ntfy.sh/{NTFY_TOPIC}"
-    resp = requests.post(
-        url,
-        data=message.encode("utf-8"),
-        headers={
-            "Title": "ARGON D35",
-            "Priority": priority,
-            "Tags": tags,
-        },
-        timeout=15,
-    )
-    print(f"[ARGON D35] Sent {alert_key} | status={resp.status_code}")
-    if resp.status_code in (200, 201, 202):
+
+    ntfy_ok = False
+    try:
+        resp = requests.post(
+            f"https://ntfy.sh/{NTFY_TOPIC}",
+            data=message.encode("utf-8"),
+            headers={"Title": "ARGON D35", "Priority": priority, "Tags": tags},
+            timeout=15,
+        )
+        print(f"[ARGON D35] ntfy {alert_key} | status={resp.status_code}")
+        ntfy_ok = resp.status_code in (200, 201, 202)
+    except Exception as e:
+        print(f"[ARGON D35] ntfy error: {e}")
+
+    send_telegram("ARGON D35", message)
+
+    if ntfy_ok or (TG_BOT_TOKEN and TG_CHAT_ID):
         state["sent"].append(alert_key)
         save_state(state)
 
@@ -195,7 +216,6 @@ def resolve_argon_state(prev_monthly: date, active_monthly: date, today: date, h
         else:
             day_num += 1
 
-        # Automatic Week-1 (Days 1..5) 3.00% reset check on past days
         if d < today and anchor_spot is not None and day_num <= 5:
             up_hit = ((max_hi - anchor_spot) / anchor_spot) * 100.0 >= 3.00
             dn_hit = ((anchor_spot - min_lo) / anchor_spot) * 100.0 >= 3.00
@@ -240,7 +260,6 @@ def run_argon():
         print("Waiting for 10:00 AM IST Anchor Spot lock.")
         return
 
-    # 1. Daily 10:00 AM Pre-Calculated Levels Briefing
     if cur_t >= dtime(10, 0):
         ce_short = int(round((anchor * 1.03) / 100.0) * 100)
         pe_short = int(round((anchor * 0.97) / 100.0) * 100)
@@ -259,7 +278,6 @@ def run_argon():
         )
         send_argon_alert(state, "DAILY_LEVELS", msg, priority="default", tags="compass")
 
-    # 2. Adjustment & Breach Checks (After 09:20 IST Gap Settle)
     move_pct = ((spot - anchor) / anchor) * 100.0
     abs_move = abs(move_pct)
     side = "UPSIDE (CE)" if move_pct > 0 else "DOWNSIDE (PE)"
@@ -283,7 +301,6 @@ def run_argon():
             )
             send_argon_alert(state, "W2_CALENDAR_45", msg, priority="urgent", tags="shield")
 
-    # 3. Mandatory T-1 Square-Off Reminder
     if today == info["t1_exit"] and cur_t >= dtime(14, 45):
         msg = (
             f"MANDATORY T-1 SQUARE-OFF TODAY!\n"
