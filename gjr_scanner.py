@@ -11,6 +11,8 @@ NIFTY_KEY = "NSE_INDEX|Nifty 50"
 
 UPSTOX_TOKEN = os.environ["UPSTOX_ACCESS_TOKEN"].strip()
 NTFY_TOPIC = os.environ["NTFY_TOPIC"].strip()
+TG_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TG_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 STATE_FILE = "gjr_state.json"
 
 HEADERS = {
@@ -19,7 +21,7 @@ HEADERS = {
 }
 
 # ==============================================================================
-# 1. ALERT SENDER (TITLE = "GJR2 BREAKOUT") & STATE DEDUPLICATION
+# 1. DUAL ALERT SENDER (NTFY + TELEGRAM) & STATE DEDUPLICATION
 # ==============================================================================
 
 def load_state(today_str: str) -> dict:
@@ -37,23 +39,42 @@ def save_state(state: dict):
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(state, f, indent=2)
 
+def send_telegram(title: str, message: str):
+    if not TG_BOT_TOKEN or not TG_CHAT_ID:
+        return
+    url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": TG_CHAT_ID,
+        "text": f"*{title}*\n{message}",
+        "parse_mode": "Markdown",
+    }
+    try:
+        r = requests.post(url, json=payload, timeout=15)
+        print(f"[GJR2 BREAKOUT] Telegram status={r.status_code}")
+    except Exception as e:
+        print(f"[GJR2 BREAKOUT] Telegram error: {e}")
+
 def send_gjr_alert(state: dict, alert_key: str, message: str, priority: str = "urgent", tags: str = "rocket"):
     if alert_key in state["sent"]:
         print(f"[GJR2 BREAKOUT] Already sent today: {alert_key}")
         return
-    url = f"https://ntfy.sh/{NTFY_TOPIC}"
-    resp = requests.post(
-        url,
-        data=message.encode("utf-8"),
-        headers={
-            "Title": "GJR2 BREAKOUT",
-            "Priority": priority,
-            "Tags": tags,
-        },
-        timeout=15,
-    )
-    print(f"[GJR2 BREAKOUT] Sent {alert_key} | status={resp.status_code}")
-    if resp.status_code in (200, 201, 202):
+
+    ntfy_ok = False
+    try:
+        resp = requests.post(
+            f"https://ntfy.sh/{NTFY_TOPIC}",
+            data=message.encode("utf-8"),
+            headers={"Title": "GJR2 BREAKOUT", "Priority": priority, "Tags": tags},
+            timeout=15,
+        )
+        print(f"[GJR2 BREAKOUT] ntfy {alert_key} | status={resp.status_code}")
+        ntfy_ok = resp.status_code in (200, 201, 202)
+    except Exception as e:
+        print(f"[GJR2 BREAKOUT] ntfy error: {e}")
+
+    send_telegram("GJR2 BREAKOUT", message)
+
+    if ntfy_ok or (TG_BOT_TOKEN and TG_CHAT_ID):
         state["sent"].append(alert_key)
         save_state(state)
 
@@ -136,7 +157,6 @@ def run_gjr():
         print("Market closed (weekend/holiday).")
         return
 
-    # GJR2 entries only occur between 10:20 AM and 13:00 PM IST
     if cur_t < dtime(10, 20) or cur_t > dtime(13, 0):
         print("Outside GJR2 breakout window (10:20 - 13:00 IST).")
         return
