@@ -1,2 +1,3 @@
 ts,cycle_id,phase,rule,day_num,spot,anchor,day_high_pct,day_low_pct,result
 2026-12-03T09:20:25+05:30,2026-12-29#0,ACTIVE,W1,2,25776.5,25600,,,NO_EXTREMES_YET
+2026-12-03T09:25:30+05:30,2026-12-29#0,ACTIVE,W1,2,25727.25,25600,0.75,0.48,OK
