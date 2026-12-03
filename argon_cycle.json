@@ -1,0 +1,18 @@
+{
+  "cycle_key": "2026-12-29",
+  "cur_monthly": "2026-12-29",
+  "next_monthly": "2027-01-25",
+  "t1_exit": "2026-12-28",
+  "cycle_start": "2026-12-02",
+  "phase": "ACTIVE",
+  "start_day": "2026-12-02",
+  "anchor": 25600,
+  "raw_anchor": 25636.05,
+  "is_w2_redeploy": false,
+  "redeploys": 0,
+  "breach_day": null,
+  "checked_through": "2026-12-02",
+  "sent": [
+    "TEXTBOOK_2026-12-29#0"
+  ]
+}
