@@ -2,35 +2,16 @@
 """
 ARGON D35 cycle scanner (ALERTS ONLY) for Nifty 50 monthly options, using the Upstox API.
 
-Cycle rules implemented (same as your previous script)
-------------------------------------------------------
-* Cycle start  = current monthly expiry - 27 calendar days (rolled forward to a trading day).
-* Anchor       = OPEN of the 10:00 IST 1-minute bar on the start day, rounded to 100. Locked once.
-* Entry legs   = SELL 3.0% CE/PE (current monthly), BUY 5.0% CE/PE wings (next monthly).
-* Week 1 (trading days 1-5): a 3.00% touch from the anchor -> mandatory exit; redeploy with a fresh
-  anchor at 10:00 on the next trading day (that new structure follows the W2-W4 rules).
-* Week 2-4 (or after a redeploy): a 3.75% touch -> adjust the breached 3% leg and start a 4.50%
-  true calendar. One alert per direction per cycle.
-* T-1 (trading day before expiry): mandatory square-off reminder from 14:45.
-
-Run it every ~5 minutes during market hours:   python argon_scanner.py scan
-Print the saved cycle state:                    python argon_scanner.py status
-
-Required env vars : UPSTOX_ACCESS_TOKEN, NTFY_TOPIC
-Optional env vars : TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
-
-Files (commit/cache them on a stateless runner):
-  argon_cycle.json     persistent cycle state: anchor, day count, phase, sent-alert flags
-  argon_cache.json     per-day cache (holidays, expiries) + system-alert dedup
-  argon_eval_log.csv   one row per live evaluation
-
-Alerts only. Nothing here places orders, and none of the rules has been backtested.
-This is not financial advice.
+Modes:
+  python argon_scanner.py scan      # default. Run every ~5 min during market hours
+  python argon_scanner.py status    # print saved cycle state
 """
 import csv
+import html
 import json
 import math
 import os
+import re
 import sys
 from datetime import date, datetime, time as dtime, timedelta
 from typing import NamedTuple, Optional
@@ -45,23 +26,24 @@ import requests
 IST = ZoneInfo("Asia/Kolkata")
 BASE_URL = "https://api.upstox.com"
 NIFTY_KEY = "NSE_INDEX|Nifty 50"
-NIFTY_ENC = quote(NIFTY_KEY, safe="")  # NSE_INDEX%7CNifty%2050
+NIFTY_ENC = quote(NIFTY_KEY, safe="")
 
 MARKET_OPEN = dtime(9, 15)
-MARKET_CLOSE = dtime(15, 32)        # includes a 2 minute grace for late cron runs
-ANCHOR_TIME = dtime(10, 0)          # anchor = open of the bar that starts here
-EXTREMES_FROM = dtime(9, 20)        # day high/low measured from here (from 10:00 on the start day)
+MARKET_CLOSE = dtime(15, 32)
+HEARTBEAT_TIME = dtime(9, 30)       # daily morning heartbeat from 09:30 IST
+ANCHOR_TIME = dtime(10, 0)
+EXTREMES_FROM = dtime(9, 20)
 T1_ALERT_TIME = dtime(14, 45)
-MAX_DATA_LAG_MIN = 5                # skip live checks if the newest 1m bar is older than this
+MAX_DATA_LAG_MIN = 5
 
-CYCLE_OFFSET_DAYS = 27              # cycle start = monthly expiry - 27 days
-W1_DAYS = 5                         # week 1 = trading days 1..5
-SELL_PCT = 3.0                      # short strikes at +/-3% of anchor
-WING_PCT = 5.0                      # long strikes (next monthly) at +/-5%
-W1_BREACH_PCT = 3.00                # week-1 mandatory exit trigger
-W2_BREACH_PCT = 3.75                # week 2-4 adjustment trigger
-CAL_PCT = 4.5                       # true-calendar strike distance
-MIN_REDEPLOY_DAYS = 3               # don't redeploy if fewer trading days remain before the T-1 exit
+CYCLE_OFFSET_DAYS = 27
+W1_DAYS = 5
+SELL_PCT = 3.0
+WING_PCT = 5.0
+W1_BREACH_PCT = 3.00
+W2_BREACH_PCT = 3.75
+CAL_PCT = 4.5
+MIN_REDEPLOY_DAYS = 3
 
 CYCLE_FILE = "argon_cycle.json"
 CACHE_FILE = "argon_cache.json"
@@ -73,8 +55,7 @@ TG_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TG_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
 HEADERS = {"Accept": "application/json", "Authorization": f"Bearer {UPSTOX_TOKEN}"}
-
-TITLE = "ARGON D35"
+DIVIDER = "────────────────────"
 
 
 # ==============================================================================
@@ -124,13 +105,17 @@ def append_csv(path: str, fields: list, row: dict) -> None:
 
 
 def round_100(val: float) -> int:
-    """Round half up to the nearest 100 (Python's round() is banker's rounding)."""
     return int(math.floor(val / 100.0 + 0.5) * 100)
 
 
 def cd(cycle: dict, key: str) -> Optional[date]:
     v = cycle.get(key)
     return date.fromisoformat(v) if v else None
+
+
+def strip_html(text: str) -> str:
+    clean = re.sub(r"<[^>]+>", "", text)
+    return html.unescape(clean)
 
 
 # ==============================================================================
@@ -162,7 +147,6 @@ def next_or_same_trading_day(d: date, holidays: set) -> date:
 
 
 def trading_days_between(a: date, b: date, holidays: set) -> list:
-    """Trading days from a to b, both inclusive."""
     out, cur = [], a
     while cur <= b:
         if is_trading_day(cur, holidays):
@@ -172,35 +156,46 @@ def trading_days_between(a: date, b: date, holidays: set) -> list:
 
 
 def trading_day_index(start: date, d: date, holidays: set) -> int:
-    """1 for the start day, 2 for the next trading day, and so on."""
     return len(trading_days_between(start, d, holidays))
 
 
+def week2_start_day(cycle_start: date, holidays: set) -> date:
+    """Returns the first trading day of Week 2 (immediately after Week-1 expiry, Day 5)."""
+    cur = cycle_start
+    for _ in range(W1_DAYS):
+        cur = next_trading_day(cur, holidays)
+    return cur
+
+
 # ==============================================================================
-# NOTIFICATIONS (plain text; delivery-checked locks)
+# NOTIFICATIONS (Telegram HTML + clean ntfy text)
 # ==============================================================================
-def send_telegram(title: str, message: str) -> bool:
+def send_telegram(html_message: str) -> bool:
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
         return False
     try:
         r = requests.post(
             f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
-            json={"chat_id": TG_CHAT_ID, "text": f"{title}\n{message}"},
+            json={
+                "chat_id": TG_CHAT_ID,
+                "text": html_message,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
             timeout=15,
         )
         log(f"Telegram status={r.status_code}")
         return r.status_code == 200
     except Exception as e:
-        # Type only: requests errors can embed the URL, which contains the bot token.
         log(f"Telegram error: {type(e).__name__}")
         return False
 
 
-def send_ntfy(title: str, message: str, priority: str, tags: str) -> bool:
+def send_ntfy(title: str, plain_message: str, priority: str, tags: str) -> bool:
     try:
         r = requests.post(
             f"https://ntfy.sh/{NTFY_TOPIC}",
-            data=message.encode("utf-8"),
+            data=plain_message.encode("utf-8"),
             headers={"Title": title, "Priority": priority, "Tags": tags},
             timeout=15,
         )
@@ -211,22 +206,18 @@ def send_ntfy(title: str, message: str, priority: str, tags: str) -> bool:
         return False
 
 
-def notify(title: str, message: str, priority: str = "high", tags: str = "shield") -> bool:
-    """True if at least one channel really delivered."""
-    ntfy_ok = send_ntfy(title, message, priority, tags)
-    tg_ok = send_telegram(title, message)
+def notify(ntfy_title: str, html_message: str, priority: str = "high", tags: str = "shield") -> bool:
+    plain = strip_html(html_message)
+    ntfy_ok = send_ntfy(ntfy_title, plain, priority, tags)
+    tg_ok = send_telegram(html_message)
     return ntfy_ok or tg_ok
 
 
-def send_once(store: dict, path: str, key: str, message: str,
-              priority: str = "high", tags: str = "shield", title: str = TITLE) -> bool:
-    """
-    Send `message` and record `key` in store['sent'] (persisted to `path`) only if delivery succeeded.
-    Returns True when sent now. Check `key in store['sent']` to know whether it has EVER been sent.
-    """
+def send_once(store: dict, path: str, key: str, html_message: str,
+              priority: str = "high", tags: str = "shield", ntfy_title: str = "ARGON D35") -> bool:
     if key in store["sent"]:
         return False
-    if notify(title, message, priority, tags):
+    if notify(ntfy_title, html_message, priority, tags):
         store["sent"].append(key)
         write_json(path, store)
         return True
@@ -238,7 +229,6 @@ def send_once(store: dict, path: str, key: str, message: str,
 # UPSTOX API
 # ==============================================================================
 def api_get(path: str, params: Optional[dict] = None, timeout: int = 20) -> Optional[dict]:
-    """GET helper. Raises AuthError on 401/403; returns None on any other failure."""
     try:
         r = requests.get(BASE_URL + path, headers=HEADERS, params=params, timeout=timeout)
     except requests.RequestException as e:
@@ -257,7 +247,6 @@ def api_get(path: str, params: Optional[dict] = None, timeout: int = 20) -> Opti
 
 
 def parse_candles(raw) -> list:
-    """Upstox candles: [timestamp, open, high, low, close, volume, oi], newest first."""
     bars = []
     for c in raw or []:
         try:
@@ -270,7 +259,6 @@ def parse_candles(raw) -> list:
 
 
 def fetch_day_bars(d: date, today: date) -> list:
-    """1-minute Nifty bars for one day (intraday endpoint for today, historical for past days)."""
     if d == today:
         path = f"/v3/historical-candle/intraday/{NIFTY_ENC}/minutes/1"
     else:
@@ -297,10 +285,6 @@ def get_nse_holidays() -> Optional[set]:
 
 
 def get_active_monthly_expiries(today: date, holidays: set) -> Optional[tuple]:
-    """
-    (current monthly, next monthly). The current monthly is the first one whose T-1 exit date is
-    today or later. Returns None if the next monthly is not listed (no guessing).
-    """
     js = api_get("/v2/option/contract", params={"instrument_key": NIFTY_KEY})
     if not js:
         return None
@@ -317,7 +301,7 @@ def get_active_monthly_expiries(today: date, holidays: set) -> Optional[tuple]:
             monthly.add(e)
     if monthly:
         monthly_list = sorted(monthly)
-    else:  # fall back to the last listed expiry of each calendar month
+    else:
         by_ym = {}
         for e in sorted(all_exp):
             by_ym[(e.year, e.month)] = e
@@ -329,7 +313,7 @@ def get_active_monthly_expiries(today: date, holidays: set) -> Optional[tuple]:
 
 
 # ==============================================================================
-# CACHE (per-day) AND CYCLE STATE (persistent)
+# CACHE & CYCLE STATE
 # ==============================================================================
 def load_cache(today: date) -> dict:
     data = read_json(CACHE_FILE, {})
@@ -354,7 +338,6 @@ def new_cycle(cur_monthly: date, next_monthly: date, holidays: set) -> dict:
         "next_monthly": next_monthly.isoformat(),
         "t1_exit": t1.isoformat(),
         "cycle_start": start.isoformat(),
-        # AWAIT_ANCHOR -> ACTIVE -> (REDEPLOY_PENDING -> AWAIT_ANCHOR ...) -> DONE
         "phase": "AWAIT_ANCHOR",
         "start_day": start.isoformat(),
         "anchor": None,
@@ -376,8 +359,6 @@ def cycle_id(cycle: dict) -> str:
 
 
 class Ctx:
-    """Per-run context with cached day bars."""
-
     def __init__(self, now: datetime, holidays: set, cache: dict):
         self.now = now
         self.today = now.date()
@@ -396,7 +377,7 @@ class Ctx:
 
 
 # ==============================================================================
-# LEVELS AND MESSAGES
+# LEVELS AND STYLED TELEGRAM CARDS
 # ==============================================================================
 def levels(anchor: float) -> dict:
     return {
@@ -412,53 +393,157 @@ def levels(anchor: float) -> dict:
 
 
 def fmt_d(iso: str) -> str:
-    return date.fromisoformat(iso).strftime("%d.%m.%Y")
+    return date.fromisoformat(iso).strftime("%d %b %Y")
 
 
 def fmt_dm(iso: str) -> str:
-    return date.fromisoformat(iso).strftime("%d-%b")
+    return date.fromisoformat(iso).strftime("%d %b").upper()
 
 
-def build_textbook(cycle: dict, spot: Optional[float], day_num: int) -> str:
+def build_textbook(cycle: dict, spot: Optional[float], day_num: int, holidays: set) -> str:
     a = cycle["anchor"]
     L = levels(a)
     cur_dm, nxt_dm = fmt_dm(cycle["cur_monthly"]), fmt_dm(cycle["next_monthly"])
     redeploy = cycle["is_w2_redeploy"]
-    label = ("WEEK-2 REDEPLOYMENT TEXTBOOK (FRESH ANCHOR)" if redeploy
-             else "ARGON D35 ENTRY TEXTBOOK (28-DAY CYCLE)")
-    lines = []
+    header = (
+        "🔄 <b>ARGON D35 | WEEK-2 REDEPLOY TEXTBOOK</b>"
+        if redeploy
+        else "🔷 <b>ARGON D35 | ENTRY TEXTBOOK</b>"
+    )
+    start_str = fmt_d(cycle["start_day"]).upper()
+    move_txt = f" (<code>{(spot - a) / a * 100:+.2f}%</code>)" if spot else ""
+    w2_day = week2_start_day(cd(cycle, "cycle_start"), holidays)
+
+    lines = [header]
     if day_num > 1:
-        lines.append(f"[LATE - first sent on day {day_num} of this structure; anchor is from the start day]")
-    lines += [
-        label,
-        f"Trade Start: {fmt_d(cycle['start_day'])} (Day {day_num}) | T-1 Exit: {fmt_d(cycle['t1_exit'])}",
-        f"Sell Expiry (Current): {fmt_d(cycle['cur_monthly'])}",
-        f"Buy Expiry (Next): {fmt_d(cycle['next_monthly'])}",
-        f"10:00 AM Spot: {cycle['raw_anchor']:.2f} | Rounded Anchor: {a}"
-        + (f" | Live Spot: {spot:.1f}" if spot else ""),
+        lines.append(f"⏳ <i>Catch-up alert on Day {day_num} (anchored from {start_str})</i>")
+
+    lines.extend([
+        f"📅 <code>{start_str}</code> · <b>DAY {day_num} / 28</b>",
+        DIVIDER,
+        "📊 <b>MARKET ANCHOR</b>",
+    ])
+    if spot:
+        lines.append(f"• <b>Live Spot:</b> <code>{spot:,.2f}</code>{move_txt}")
+    lines.extend([
+        f"• <b>10 AM Spot:</b> <code>{cycle['raw_anchor']:,.2f}</code>",
+        f"• <b>Fixed Anchor:</b> <b><code>{a:,}</code></b> 🔒",
         "",
-        "1. ENTRY LEGS (DIAGONAL)",
-        f"- SELL {SELL_PCT:.1f}%: {L['ce_sell']} CE & {L['pe_sell']} PE ({cur_dm})",
-        f"- BUY {WING_PCT:.1f}%: {L['ce_buy']} CE & {L['pe_buy']} PE ({nxt_dm})",
+        "📌 <b>ENTRY LEGS (DIAGONAL)</b>",
+        f"🔴 <b>SELL {SELL_PCT:.1f}% | <code>{cur_dm}</code></b>",
+        f"   • <code>{L['ce_sell']:,} CE</code>",
+        f"   • <code>{L['pe_sell']:,} PE</code>",
         "",
-    ]
+        f"🟢 <b>BUY {WING_PCT:.1f}% | <code>{nxt_dm}</code></b>",
+        f"   • <code>{L['ce_buy']:,} CE</code>",
+        f"   • <code>{L['pe_buy']:,} PE</code>",
+        "",
+    ])
+
     if not redeploy:
-        lines += [
-            f"2. WEEK-1 MANDATORY EXIT ({W1_BREACH_PCT:.2f}% touch, days 1-{W1_DAYS})",
-            f"- Up {a * (1 + W1_BREACH_PCT / 100):.1f} ({L['ce_sell']} CE) | "
-            f"Down {a * (1 - W1_BREACH_PCT / 100):.1f} ({L['pe_sell']} PE)",
-            "- On a touch: exit all 4 legs and redeploy fresh at 10:00 next trading day.",
+        lines.extend([
+            f"⚠️ <b>WEEK 1 | MANDATORY EXIT (<code>{W1_BREACH_PCT:.2f}%</code>)</b>",
+            f"🔺 Upper: <b><code>{a * (1 + W1_BREACH_PCT / 100):,.1f}</code></b> (<code>{L['ce_sell']:,} CE</code>)",
+            f"🔻 Lower: <b><code>{a * (1 - W1_BREACH_PCT / 100):,.1f}</code></b> (<code>{L['pe_sell']:,} PE</code>)",
+            f"👉 <i>Days 1–{W1_DAYS}: Touch either level → EXIT ALL 4 LEGS, stay flat through Week 1, &amp; redeploy Week 2 on <b><code>{fmt_d(w2_day.isoformat())}</code></b> at 10:00 AM.</i>",
             "",
-            f"3. W2-W4 ADJUSTMENT ROADMAP ({W2_BREACH_PCT:.2f}% touch)",
-        ]
+            f"🔄 <b>WEEK 2–4 | ADJUSTMENT (<code>{W2_BREACH_PCT:.2f}%</code>)</b>",
+        ])
     else:
-        lines += [f"2. W2-W4 RULES ({W2_BREACH_PCT:.2f}% touch)"]
-    lines += [
-        f"- Trigger: Up {a * (1 + W2_BREACH_PCT / 100):.1f} ({L['trig_up']} CE) | "
-        f"Down {a * (1 - W2_BREACH_PCT / 100):.1f} ({L['trig_dn']} PE)",
-        f"- {CAL_PCT:.2f}% true calendar: {L['cal_up']} CE (up) / {L['cal_dn']} PE (down)",
-    ]
+        lines.append(f"🔄 <b>WEEK 2–4 | ADJUSTMENT (<code>{W2_BREACH_PCT:.2f}%</code>)</b>")
+
+    lines.extend([
+        f"🔺 Upper: <b><code>{a * (1 + W2_BREACH_PCT / 100):,.1f}</code></b> | 🔻 Lower: <b><code>{a * (1 - W2_BREACH_PCT / 100):,.1f}</code></b>",
+        f"👉 <i>On touch → Adjust <code>{SELL_PCT:.1f}%</code> leg &amp; start <b><code>{CAL_PCT:.2f}%</code> True Calendar</b>:</i>",
+        f"   • Upside: <b><code>{L['cal_up']:,} CE</code></b> (<code>{cur_dm}</code> / <code>{nxt_dm}</code>)",
+        f"   • Downside: <b><code>{L['cal_dn']:,} PE</code></b> (<code>{cur_dm}</code> / <code>{nxt_dm}</code>)",
+        "",
+        "🗓️ <b>CYCLE DATES</b>",
+        f"• <b>T-1 Exit:</b> <code>{fmt_d(cycle['t1_exit'])}</code> (<code>15:15 IST</code>)",
+        f"• <b>Sell Expiry:</b> <code>{fmt_d(cycle['cur_monthly'])}</code>",
+        f"• <b>Buy Expiry:</b> <code>{fmt_d(cycle['next_monthly'])}</code>",
+    ])
     return "\n".join(lines)
+
+
+def send_morning_heartbeat(cycle: dict, ctx: Ctx) -> None:
+    """Sends a 1-per-day 09:30 AM IST status card showing % from anchor & distance to breach."""
+    if ctx.t < HEARTBEAT_TIME:
+        return
+    hb_key = f"HEARTBEAT_{ctx.today.isoformat()}"
+    if hb_key in ctx.cache["sent"]:
+        return
+
+    phase = cycle["phase"]
+    today_str = fmt_d(ctx.today.isoformat()).upper()
+    cycle_day = trading_day_index(cd(cycle, "cycle_start"), ctx.today, ctx.holidays)
+
+    if phase == "DONE":
+        return
+
+    if phase == "REDEPLOY_PENDING":
+        w2_day = week2_start_day(cd(cycle, "cycle_start"), ctx.holidays)
+        msg = (
+            f"☀️ <b>ARGON D35 | MORNING HEARTBEAT</b>\n"
+            f"📅 <code>{today_str}</code> · <b>DAY {cycle_day} / 28</b>\n"
+            f"{DIVIDER}\n"
+            f"⏸️ <b>STATUS:</b> <b>FLAT (WEEK-1 COOL-OFF)</b>\n"
+            f"• Week-1 breached on <code>{fmt_d(cycle['breach_day'])}</code>.\n"
+            f"• Fresh Week-2 Textbook deploys on <b><code>{fmt_d(w2_day.isoformat())}</code></b> at <code>10:00 AM</code>."
+        )
+        send_once(ctx.cache, CACHE_FILE, hb_key, msg, priority="low", tags="sunny")
+        return
+
+    if phase != "ACTIVE" or cycle.get("anchor") is None:
+        return
+
+    # Skip heartbeat on Day 1 of a structure since the full Entry Textbook fires at 10:00 AM
+    if ctx.today == cd(cycle, "start_day"):
+        return
+
+    bars = ctx.day_bars(ctx.today)
+    if not bars:
+        return
+    spot = bars[-1].c
+    a = cycle["anchor"]
+    L = levels(a)
+    cur_dm, nxt_dm = fmt_dm(cycle["cur_monthly"]), fmt_dm(cycle["next_monthly"])
+
+    struct_day = trading_day_index(cd(cycle, "start_day"), ctx.today, ctx.holidays)
+    is_w1 = (not cycle["is_w2_redeploy"]) and (struct_day <= W1_DAYS)
+    breach_pct = W1_BREACH_PCT if is_w1 else W2_BREACH_PCT
+    rule_badge = f"W1 EXIT ({breach_pct:.2f}%)" if is_w1 else f"W2–W4 ADJ ({breach_pct:.2f}%)"
+
+    up_lvl = a * (1.0 + breach_pct / 100.0)
+    dn_lvl = a * (1.0 - breach_pct / 100.0)
+
+    move_pct = (spot - a) / a * 100.0
+    up_rem_pts = up_lvl - spot
+    up_rem_pct = (up_rem_pts / a) * 100.0
+    dn_rem_pts = spot - dn_lvl
+    dn_rem_pct = (dn_rem_pts / a) * 100.0
+
+    up_status = "🚨 BREACHED" if up_rem_pts <= 0 else f"<code>{up_rem_pts:,.1f} pts</code> (<code>{up_rem_pct:.2f}%</code>) away"
+    dn_status = "🚨 BREACHED" if dn_rem_pts <= 0 else f"<code>{dn_rem_pts:,.1f} pts</code> (<code>{dn_rem_pct:.2f}%</code>) away"
+
+    msg = (
+        f"☀️ <b>ARGON D35 | MORNING HEARTBEAT</b>\n"
+        f"📅 <code>{today_str}</code> · <b>DAY {cycle_day} / 28</b> (<code>{rule_badge}</code>)\n"
+        f"{DIVIDER}\n"
+        f"📊 <b>SPOT &amp; DISTANCE FROM ANCHOR</b>\n"
+        f"• <b>Live Spot:</b> <code>{spot:,.2f}</code> (<b><code>{move_pct:+.2f}%</code></b> from Anchor)\n"
+        f"• <b>Fixed Anchor:</b> <b><code>{a:,}</code></b> 🔒\n"
+        f"\n"
+        f"🎯 <b>BREACH PROXIMITY (<code>±{breach_pct:.2f}%</code>)</b>\n"
+        f"🔺 <b>Upper (<code>{up_lvl:,.1f}</code>):</b> {up_status}\n"
+        f"🔻 <b>Lower (<code>{dn_lvl:,.1f}</code>):</b> {dn_status}\n"
+        f"\n"
+        f"📌 <b>ACTIVE DIAGONAL LEGS</b>\n"
+        f"🔴 <b>SELL:</b> <code>{L['ce_sell']:,} CE</code> &amp; <code>{L['pe_sell']:,} PE</code> (<code>{cur_dm}</code>)\n"
+        f"🟢 <b>BUY:</b>  <code>{L['ce_buy']:,} CE</code> &amp; <code>{L['pe_buy']:,} PE</code> (<code>{nxt_dm}</code>)\n"
+        f"🗓️ <b>T-1 Exit:</b> <code>{fmt_d(cycle['t1_exit'])}</code> (<code>15:15 IST</code>)"
+    )
+    send_once(ctx.cache, CACHE_FILE, hb_key, msg, priority="low", tags="sunny")
 
 
 # ==============================================================================
@@ -468,7 +553,7 @@ def anchor_price_from_bars(bars: list, allow_fallback: bool) -> Optional[float]:
     for b in bars:
         if b.ts.time() == ANCHOR_TIME:
             return b.o
-    if allow_fallback:  # last close just before 10:00 (= price at 10:00:00)
+    if allow_fallback:
         prior = [b for b in bars if dtime(9, 55) <= b.ts.time() < ANCHOR_TIME]
         if prior:
             return prior[-1].c
@@ -491,9 +576,10 @@ def lock_anchor(cycle: dict, ctx: Ctx) -> bool:
             log("10:00 bar not available yet; waiting.")
         else:
             log(f"No usable 10:00 price for {sd}.")
-            ctx.system_alert(f"GAP_ANCHOR_{sd}",
-                             f"DATA GAP: no 10:00 bar found for start day {fmt_d(sd.isoformat())}. "
-                             f"Cannot lock the anchor; will keep retrying.")
+            ctx.system_alert(
+                f"GAP_ANCHOR_{sd}",
+                f"⚠️ <b>ARGON D35 | DATA GAP</b>\nNo 10:00 AM bar found for <code>{fmt_d(sd.isoformat())}</code>. Retrying.",
+            )
         return False
     cycle["raw_anchor"] = round(px, 2)
     cycle["anchor"] = round_100(px)
@@ -506,15 +592,20 @@ def lock_anchor(cycle: dict, ctx: Ctx) -> bool:
 
 def start_redeploy(cycle: dict, ctx: Ctx) -> bool:
     bd = cd(cycle, "breach_day")
-    first = next_trading_day(bd, ctx.holidays)
+    first = week2_start_day(cd(cycle, "cycle_start"), ctx.holidays)
     if ctx.today < first:
         return False
     t1 = cd(cycle, "t1_exit")
     remaining = len(trading_days_between(first, t1, ctx.holidays))
     if remaining < MIN_REDEPLOY_DAYS:
         key = f"NO_REDEPLOY_{cycle_id(cycle)}"
-        msg = (f"NO REDEPLOY: week-1 breach on {fmt_d(bd.isoformat())} and only {remaining} trading day(s) "
-               f"remain before the T-1 exit ({fmt_d(cycle['t1_exit'])}). Cycle finished; stay flat.")
+        msg = (
+            f"🛑 <b>ARGON D35 | NO REDEPLOY</b>\n"
+            f"{DIVIDER}\n"
+            f"Week-1 breach occurred on <code>{fmt_d(bd.isoformat())}</code>, leaving only "
+            f"<b>{remaining} trading day(s)</b> after Week-1 expiry before T-1 exit (<code>{fmt_d(cycle['t1_exit'])}</code>).\n"
+            f"👉 <i>Cycle complete — stay flat until next monthly cycle.</i>"
+        )
         send_once(cycle, CYCLE_FILE, key, msg, priority="high", tags="stop_sign")
         cycle["phase"] = "DONE"
         save_cycle(cycle)
@@ -525,14 +616,13 @@ def start_redeploy(cycle: dict, ctx: Ctx) -> bool:
     cycle["anchor"] = None
     cycle["raw_anchor"] = None
     cycle["phase"] = "AWAIT_ANCHOR"
-    cycle["checked_through"] = bd.isoformat()
+    cycle["checked_through"] = prev_trading_day(first, ctx.holidays).isoformat()
     save_cycle(cycle)
-    log(f"Redeploy structure #{cycle['redeploys']} starts {first}")
+    log(f"Redeploy structure #{cycle['redeploys']} starts on Week-2 Day 1: {first}")
     return True
 
 
 def day_extremes(cycle: dict, d: date, bars: list) -> Optional[tuple]:
-    """(high, low) for the day, measured from 09:20 (from the 10:00 anchor bar on the start day)."""
     from_t = EXTREMES_FROM
     if d == cd(cycle, "start_day"):
         from_t = max(from_t, ANCHOR_TIME)
@@ -543,7 +633,6 @@ def day_extremes(cycle: dict, d: date, bars: list) -> Optional[tuple]:
 
 
 def apply_rules(cycle: dict, d: date, ext: tuple, ctx: Ctx, spot: Optional[float], late: bool) -> str:
-    """Returns 'OK', 'BREACH' (week-1 exit, phase changed) or 'RETRY' (alert not delivered)."""
     anchor = cycle["anchor"]
     hi, lo = ext
     up = (hi - anchor) / anchor * 100.0
@@ -552,27 +641,34 @@ def apply_rules(cycle: dict, d: date, ext: tuple, ctx: Ctx, spot: Optional[float
     cid = cycle_id(cycle)
     day_num = trading_day_index(start, d, ctx.holidays)
     is_w1 = (not cycle["is_w2_redeploy"]) and day_num <= W1_DAYS
-    prefix = f"[LATE - found on replay of {fmt_d(d.isoformat())}] " if late else ""
-    spot_txt = f"Live Spot {spot:.1f}" if spot else "Spot n/a"
+    late_tag = f"⏳ <i>Replay of {fmt_d(d.isoformat())}</i>\n" if late else ""
+    spot_line = f"• <b>Live Spot:</b> <code>{spot:,.2f}</code>\n" if spot else ""
     L = levels(anchor)
     cur_dm, nxt_dm = fmt_dm(cycle["cur_monthly"]), fmt_dm(cycle["next_monthly"])
 
     if is_w1:
         if max(up, dn) >= W1_BREACH_PCT:
-            side = "UP" if up >= dn else "DOWN"
-            leg = f"{L['ce_sell']} CE" if side == "UP" else f"{L['pe_sell']} PE"
-            redeploy_day = next_trading_day(d, ctx.holidays)
+            side = "UPSIDE" if up >= dn else "DOWNSIDE"
+            arrow = "🔺" if side == "UPSIDE" else "🔻"
+            leg = f"{L['ce_sell']:,} CE" if side == "UPSIDE" else f"{L['pe_sell']:,} PE"
+            redeploy_day = week2_start_day(cd(cycle, "cycle_start"), ctx.holidays)
             msg = (
-                f"{prefix}WEEK-1 {W1_BREACH_PCT:.2f}% TOUCH - MANDATORY EXIT!\n"
-                f"Day {day_num} high {hi:.1f} ({up:+.2f}%) / low {lo:.1f} ({-dn:+.2f}%) vs anchor {anchor} "
-                f"[{side}, short leg {leg}]. {spot_txt}.\n"
-                f"Action: close all 4 Argon legs. Fresh textbook at 10:00 on "
-                f"{fmt_d(redeploy_day.isoformat())}."
+                f"🚨 <b>ARGON D35 | WEEK-1 MANDATORY EXIT!</b>\n"
+                f"{late_tag}"
+                f"📅 <code>{fmt_d(d.isoformat()).upper()}</code> · <b>DAY {day_num}</b>\n"
+                f"{DIVIDER}\n"
+                f"{spot_line}"
+                f"• <b>Day High / Low:</b> <code>{hi:,.1f}</code> (<code>{up:+.2f}%</code>) / <code>{lo:,.1f}</code> (<code>{-dn:+.2f}%</code>)\n"
+                f"• <b>Fixed Anchor:</b> <code>{anchor:,}</code>\n"
+                f"• <b>Breach Side:</b> {arrow} <b>{side}</b> (Short <code>{leg}</code>)\n"
+                f"{DIVIDER}\n"
+                f"👉 <b>ACTION:</b> Square off all 4 Argon legs immediately.\n"
+                f"⏸️ Stay flat through Week-1 expiry; fresh Week-2 Textbook arrives at <code>10:00 AM</code> on <b><code>{fmt_d(redeploy_day.isoformat())}</code></b>."
             )
             key = f"W1_EXIT_{cid}"
             send_once(cycle, CYCLE_FILE, key, msg, priority="urgent", tags="rotating_light")
             if key not in cycle["sent"]:
-                return "RETRY"  # not delivered: do not advance the state machine
+                return "RETRY"
             cycle["phase"] = "REDEPLOY_PENDING"
             cycle["breach_day"] = d.isoformat()
             save_cycle(cycle)
@@ -586,13 +682,21 @@ def apply_rules(cycle: dict, d: date, ext: tuple, ctx: Ctx, spot: Optional[float
         if pct >= W2_BREACH_PCT:
             breached_stk = L["ce_sell"] if opt == "CE" else L["pe_sell"]
             extreme = hi if side == "UP" else lo
+            arrow = "🔺 UPSIDE" if side == "UP" else "🔻 DOWNSIDE"
             msg = (
-                f"{prefix}W2-W4 {W2_BREACH_PCT:.2f}% TOUCH ({side}) - ADJUST & START {CAL_PCT:.2f}% CALENDAR!\n"
-                f"Day {day_num} extreme {extreme:.1f} ({pct:+.2f}% vs anchor {anchor}). {spot_txt}.\n"
-                f"1. Adjust breached {SELL_PCT:.1f}% leg: {breached_stk} {opt} ({cur_dm})\n"
-                f"2. Fresh {CAL_PCT:.2f}% true calendar now:\n"
-                f"   - SELL {cal_stk} {opt} ({cur_dm})\n"
-                f"   - BUY  {cal_stk} {opt} ({nxt_dm})"
+                f"⚡ <b>ARGON D35 | {W2_BREACH_PCT:.2f}% BREACH — ADJUST NOW!</b>\n"
+                f"{late_tag}"
+                f"📅 <code>{fmt_d(d.isoformat()).upper()}</code> · <b>DAY {day_num}</b>\n"
+                f"{DIVIDER}\n"
+                f"{spot_line}"
+                f"• <b>Breach Extreme:</b> <code>{extreme:,.1f}</code> (<code>{pct:+.2f}%</code> vs Anchor <code>{anchor:,}</code>)\n"
+                f"• <b>Direction:</b> {arrow}\n"
+                f"{DIVIDER}\n"
+                f"1️⃣ <b>Adjust Breached {SELL_PCT:.1f}% Leg:</b>\n"
+                f"   • Close / Roll <code>{breached_stk:,} {opt}</code> (<code>{cur_dm}</code>)\n\n"
+                f"2️⃣ <b>Initiate Fresh {CAL_PCT:.2f}% True Calendar:</b>\n"
+                f"   🔴 <b>SELL:</b> <code>{cal_stk:,} {opt}</code> (<code>{cur_dm}</code>)\n"
+                f"   🟢 <b>BUY:</b>  <code>{cal_stk:,} {opt}</code> (<code>{nxt_dm}</code>)"
             )
             send_once(cycle, CYCLE_FILE, f"CAL45_{side}_{cid}", msg, priority="urgent", tags="shield")
     return "OK"
@@ -605,20 +709,20 @@ def ensure_textbook(cycle: dict, ctx: Ctx) -> None:
     today_bars = ctx.day_bars(ctx.today)
     spot = today_bars[-1].c if today_bars else None
     day_num = trading_day_index(cd(cycle, "start_day"), ctx.today, ctx.holidays)
-    send_once(cycle, CYCLE_FILE, key, build_textbook(cycle, spot, day_num), priority="high", tags="book")
+    send_once(cycle, CYCLE_FILE, key, build_textbook(cycle, spot, day_num, ctx.holidays), priority="high", tags="book")
 
 
 def replay_past_days(cycle: dict, ctx: Ctx) -> str:
-    """Evaluate every fully-completed trading day since the last check. 'OK', 'BREACH' or 'STOP'."""
     ct = cd(cycle, "checked_through")
     days = trading_days_between(ct + timedelta(days=1), ctx.today - timedelta(days=1), ctx.holidays)
     for d in days:
         bars = ctx.day_bars(d)
         if not bars:
             log(f"No candles for {d}; cannot evaluate that day yet.")
-            ctx.system_alert(f"GAP_DAY_{d}",
-                             f"DATA GAP: no 1-minute candles for {fmt_d(d.isoformat())}. Breach checks for that "
-                             f"day are on hold until data returns.")
+            ctx.system_alert(
+                f"GAP_DAY_{d}",
+                f"⚠️ <b>ARGON D35 | DATA GAP</b>\nNo 1-minute candles for <code>{fmt_d(d.isoformat())}</code>. Replay paused.",
+            )
             return "STOP"
         ext = day_extremes(cycle, d, bars)
         if ext is not None:
@@ -670,14 +774,14 @@ def live_check(cycle: dict, ctx: Ctx) -> None:
 
 
 def advance(cycle: dict, ctx: Ctx) -> None:
-    for _ in range(12):  # state-machine steps; the cap is a safety net
+    for _ in range(12):
         phase = cycle["phase"]
         if phase == "DONE":
             log("Cycle finished (no redeploy). Nothing to do.")
             return
         if phase == "REDEPLOY_PENDING":
             if not start_redeploy(cycle, ctx):
-                log("Redeploy pending for a later trading day.")
+                log("Redeploy pending until Week-2 start day.")
                 return
             continue
         if phase == "AWAIT_ANCHOR":
@@ -732,9 +836,10 @@ def run_scan() -> None:
     if cache["expiries"] is None:
         exp = get_active_monthly_expiries(today, holidays)
         if exp is None:
-            ctx.system_alert("GAP_EXPIRY",
-                             "DATA GAP: could not determine current/next monthly Nifty expiries "
-                             "(next monthly may not be listed). Scanner paused.")
+            ctx.system_alert(
+                "GAP_EXPIRY",
+                "⚠️ <b>ARGON D35 | EXPIRY DATA GAP</b>\nCould not fetch current/next monthly Nifty expiries.",
+            )
             return
         cache["expiries"] = [exp[0].isoformat(), exp[1].isoformat()]
         save_cache(cache)
@@ -752,12 +857,16 @@ def run_scan() -> None:
         return
 
     advance(cycle, ctx)
+    send_morning_heartbeat(cycle, ctx)
 
-    # T-1 reminder (only while a structure is live)
     if (cycle["phase"] == "ACTIVE" and today == cd(cycle, "t1_exit") and ctx.t >= T1_ALERT_TIME):
-        msg = (f"MANDATORY T-1 EXIT TODAY ({fmt_d(cycle['t1_exit'])})!\n"
-               f"Expiry is tomorrow ({fmt_d(cycle['cur_monthly'])}). Square off all open Argon and "
-               f"calendar legs between 15:10 and 15:25 IST.")
+        msg = (
+            f"⏰ <b>ARGON D35 | MANDATORY T-1 EXIT TODAY</b>\n"
+            f"📅 <code>{fmt_d(cycle['t1_exit']).upper()}</code>\n"
+            f"{DIVIDER}\n"
+            f"Monthly expiry is tomorrow (<code>{fmt_d(cycle['cur_monthly'])}</code>).\n"
+            f"👉 <b>ACTION:</b> Square off all open Argon and Calendar legs between <code>15:10 – 15:25 IST</code>."
+        )
         send_once(cycle, CYCLE_FILE, f"T1_EXIT_{cycle['cycle_key']}", msg,
                   priority="urgent", tags="alarm_clock")
 
@@ -778,9 +887,11 @@ def main() -> int:
     except AuthError as e:
         log(str(e))
         cache = load_cache(datetime.now(IST).date())
-        send_once(cache, CACHE_FILE, "AUTH_FAIL",
-                  f"{e}\nAccess tokens expire daily. Refresh UPSTOX_ACCESS_TOKEN.",
-                  priority="high", tags="warning", title="ARGON D35: UPSTOX AUTH FAILED")
+        send_once(
+            cache, CACHE_FILE, "AUTH_FAIL",
+            f"🔑 <b>ARGON D35 | UPSTOX AUTH FAILED</b>\n{html.escape(str(e))}\nRefresh <code>UPSTOX_ACCESS_TOKEN</code>.",
+            priority="high", tags="warning", ntfy_title="ARGON D35: UPSTOX AUTH FAILED",
+        )
     return 0
 
 
