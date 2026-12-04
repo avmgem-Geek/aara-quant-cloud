@@ -21,6 +21,22 @@ from zoneinfo import ZoneInfo
 import requests
 
 # ==============================================================================
+# ACTUAL LIVE TRADE OVERRIDE (Auto-applies ONLY to matching cycle_key)
+# Update these values whenever your actual executed strikes/prices differ from 10 AM model
+# ==============================================================================
+ACTUAL_TRADE_OVERRIDE = {
+    "enabled": True,
+    "cycle_key": "2026-12-29",
+    "actual_anchor": 25650,          # Midpoint of 26400 CE & 24900 PE
+    "legs": [
+        {"side": "SELL", "opt": "CE", "strike": 26400, "expiry": "2026-12-29", "qty": 65, "avg_px": 143.35},
+        {"side": "SELL", "opt": "PE", "strike": 24900, "expiry": "2026-12-29", "qty": 65, "avg_px": 124.55},
+        {"side": "BUY",  "opt": "CE", "strike": 26900, "expiry": "2027-01-25", "qty": 65, "avg_px": 190.70},
+        {"side": "BUY",  "opt": "PE", "strike": 24400, "expiry": "2027-01-25", "qty": 65, "avg_px": 129.35},
+    ],
+}
+
+# ==============================================================================
 # CONFIG
 # ==============================================================================
 IST = ZoneInfo("Asia/Kolkata")
@@ -30,7 +46,7 @@ NIFTY_ENC = quote(NIFTY_KEY, safe="")
 
 MARKET_OPEN = dtime(9, 15)
 MARKET_CLOSE = dtime(15, 32)
-HEARTBEAT_TIME = dtime(9, 30)       # daily morning heartbeat from 09:30 IST
+HEARTBEAT_TIME = dtime(9, 30)
 ANCHOR_TIME = dtime(10, 0)
 EXTREMES_FROM = dtime(9, 20)
 T1_ALERT_TIME = dtime(14, 45)
@@ -77,6 +93,14 @@ def log(msg: str) -> None:
     print(f"[{datetime.now(IST):%H:%M:%S}] {msg}", flush=True)
 
 
+def fnum(x, default: float = 0.0) -> float:
+    try:
+        v = float(x)
+        return v if math.isfinite(v) else default
+    except (TypeError, ValueError):
+        return default
+
+
 def read_json(path: str, default):
     if not os.path.exists(path):
         return default
@@ -116,6 +140,20 @@ def cd(cycle: dict, key: str) -> Optional[date]:
 def strip_html(text: str) -> str:
     clean = re.sub(r"<[^>]+>", "", text)
     return html.unescape(clean)
+
+
+def has_active_override(cycle: dict) -> bool:
+    return (
+        ACTUAL_TRADE_OVERRIDE.get("enabled", False)
+        and cycle.get("cycle_key") == ACTUAL_TRADE_OVERRIDE.get("cycle_key")
+        and not cycle.get("is_w2_redeploy", False)
+    )
+
+
+def get_effective_anchor(cycle: dict) -> Optional[float]:
+    if has_active_override(cycle) and ACTUAL_TRADE_OVERRIDE.get("actual_anchor"):
+        return float(ACTUAL_TRADE_OVERRIDE["actual_anchor"])
+    return float(cycle["anchor"]) if cycle.get("anchor") is not None else None
 
 
 # ==============================================================================
@@ -160,7 +198,6 @@ def trading_day_index(start: date, d: date, holidays: set) -> int:
 
 
 def week2_start_day(cycle_start: date, holidays: set) -> date:
-    """Returns the first trading day of Week 2 (immediately after Week-1 expiry, Day 5)."""
     cur = cycle_start
     for _ in range(W1_DAYS):
         cur = next_trading_day(cur, holidays)
@@ -168,7 +205,7 @@ def week2_start_day(cycle_start: date, holidays: set) -> date:
 
 
 # ==============================================================================
-# NOTIFICATIONS (Telegram HTML + clean ntfy text)
+# NOTIFICATIONS
 # ==============================================================================
 def send_telegram(html_message: str) -> bool:
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
@@ -226,7 +263,7 @@ def send_once(store: dict, path: str, key: str, html_message: str,
 
 
 # ==============================================================================
-# UPSTOX API
+# UPSTOX API & LIVE MTM VALUATION
 # ==============================================================================
 def api_get(path: str, params: Optional[dict] = None, timeout: int = 20) -> Optional[dict]:
     try:
@@ -267,6 +304,34 @@ def fetch_day_bars(d: date, today: date) -> list:
     js = api_get(path)
     bars = parse_candles((js or {}).get("data", {}).get("candles", []))
     return [b for b in bars if b.ts.date() == d]
+
+
+def fetch_live_mtm(legs: list) -> Optional[dict]:
+    """Fetches current LTPs from Upstox option chains and computes live MTM P&L."""
+    expiries = sorted({leg["expiry"] for leg in legs})
+    ltp_map = {}
+    for exp in expiries:
+        js = api_get("/v2/option/chain", params={"instrument_key": NIFTY_KEY, "expiry_date": exp}, timeout=15)
+        for row in (js or {}).get("data", []) or []:
+            stk = int(round(fnum(row.get("strike_price"))))
+            ce_ltp = fnum((row.get("call_options") or {}).get("market_data", {}).get("ltp"))
+            pe_ltp = fnum((row.get("put_options") or {}).get("market_data", {}).get("ltp"))
+            if ce_ltp > 0:
+                ltp_map[(exp, stk, "CE")] = ce_ltp
+            if pe_ltp > 0:
+                ltp_map[(exp, stk, "PE")] = pe_ltp
+
+    total_pnl = 0.0
+    priced_legs = []
+    for leg in legs:
+        ltp = ltp_map.get((leg["expiry"], leg["strike"], leg["opt"]))
+        if ltp is None:
+            return None
+        diff = (ltp - leg["avg_px"]) if leg["side"] == "BUY" else (leg["avg_px"] - ltp)
+        leg_pnl = diff * leg["qty"]
+        total_pnl += leg_pnl
+        priced_legs.append({**leg, "ltp": ltp, "pnl": leg_pnl})
+    return {"total_pnl": total_pnl, "legs": priced_legs}
 
 
 def get_nse_holidays() -> Optional[set]:
@@ -379,8 +444,8 @@ class Ctx:
 # ==============================================================================
 # LEVELS AND STYLED TELEGRAM CARDS
 # ==============================================================================
-def levels(anchor: float) -> dict:
-    return {
+def levels(anchor: float, cycle: dict) -> dict:
+    base = {
         "ce_sell": round_100(anchor * (1 + SELL_PCT / 100)),
         "pe_sell": round_100(anchor * (1 - SELL_PCT / 100)),
         "ce_buy": round_100(anchor * (1 + WING_PCT / 100)),
@@ -390,6 +455,17 @@ def levels(anchor: float) -> dict:
         "cal_up": round_100(anchor * (1 + CAL_PCT / 100)),
         "cal_dn": round_100(anchor * (1 - CAL_PCT / 100)),
     }
+    if has_active_override(cycle):
+        for leg in ACTUAL_TRADE_OVERRIDE["legs"]:
+            if leg["side"] == "SELL" and leg["opt"] == "CE":
+                base["ce_sell"] = leg["strike"]
+            elif leg["side"] == "SELL" and leg["opt"] == "PE":
+                base["pe_sell"] = leg["strike"]
+            elif leg["side"] == "BUY" and leg["opt"] == "CE":
+                base["ce_buy"] = leg["strike"]
+            elif leg["side"] == "BUY" and leg["opt"] == "PE":
+                base["pe_buy"] = leg["strike"]
+    return base
 
 
 def fmt_d(iso: str) -> str:
@@ -401,8 +477,8 @@ def fmt_dm(iso: str) -> str:
 
 
 def build_textbook(cycle: dict, spot: Optional[float], day_num: int, holidays: set) -> str:
-    a = cycle["anchor"]
-    L = levels(a)
+    a = get_effective_anchor(cycle)
+    L = levels(a, cycle)
     cur_dm, nxt_dm = fmt_dm(cycle["cur_monthly"]), fmt_dm(cycle["next_monthly"])
     redeploy = cycle["is_w2_redeploy"]
     header = (
@@ -427,7 +503,7 @@ def build_textbook(cycle: dict, spot: Optional[float], day_num: int, holidays: s
         lines.append(f"• <b>Live Spot:</b> <code>{spot:,.2f}</code>{move_txt}")
     lines.extend([
         f"• <b>10 AM Spot:</b> <code>{cycle['raw_anchor']:,.2f}</code>",
-        f"• <b>Fixed Anchor:</b> <b><code>{a:,}</code></b> 🔒",
+        f"• <b>Active Anchor:</b> <b><code>{a:,.0f}</code></b> 🔒",
         "",
         "📌 <b>ENTRY LEGS (DIAGONAL)</b>",
         f"🔴 <b>SELL {SELL_PCT:.1f}% | <code>{cur_dm}</code></b>",
@@ -467,7 +543,7 @@ def build_textbook(cycle: dict, spot: Optional[float], day_num: int, holidays: s
 
 
 def send_morning_heartbeat(cycle: dict, ctx: Ctx) -> None:
-    """Sends a 1-per-day 09:30 AM IST status card showing % from anchor & distance to breach."""
+    """Sends a 1-per-day 09:30 AM IST status card showing % from anchor, breach distance & live MTM."""
     if ctx.t < HEARTBEAT_TIME:
         return
     hb_key = f"HEARTBEAT_{ctx.today.isoformat()}"
@@ -494,10 +570,10 @@ def send_morning_heartbeat(cycle: dict, ctx: Ctx) -> None:
         send_once(ctx.cache, CACHE_FILE, hb_key, msg, priority="low", tags="sunny")
         return
 
-    if phase != "ACTIVE" or cycle.get("anchor") is None:
+    a = get_effective_anchor(cycle)
+    if phase != "ACTIVE" or a is None:
         return
 
-    # Skip heartbeat on Day 1 of a structure since the full Entry Textbook fires at 10:00 AM
     if ctx.today == cd(cycle, "start_day"):
         return
 
@@ -505,17 +581,18 @@ def send_morning_heartbeat(cycle: dict, ctx: Ctx) -> None:
     if not bars:
         return
     spot = bars[-1].c
-    a = cycle["anchor"]
-    L = levels(a)
+    L = levels(a, cycle)
     cur_dm, nxt_dm = fmt_dm(cycle["cur_monthly"]), fmt_dm(cycle["next_monthly"])
 
     struct_day = trading_day_index(cd(cycle, "start_day"), ctx.today, ctx.holidays)
     is_w1 = (not cycle["is_w2_redeploy"]) and (struct_day <= W1_DAYS)
     breach_pct = W1_BREACH_PCT if is_w1 else W2_BREACH_PCT
-    rule_badge = f"W1 EXIT ({breach_pct:.2f}%)" if is_w1 else f"W2–W4 ADJ ({breach_pct:.2f}%)"
+    rule_badge = f"W1 EXIT ±{breach_pct:.2f}%" if is_w1 else f"W2–W4 ADJ ±{breach_pct:.2f}%"
 
     up_lvl = a * (1.0 + breach_pct / 100.0)
     dn_lvl = a * (1.0 - breach_pct / 100.0)
+    w2_up = a * (1.0 + W2_BREACH_PCT / 100.0)
+    w2_dn = a * (1.0 - W2_BREACH_PCT / 100.0)
 
     move_pct = (spot - a) / a * 100.0
     up_rem_pts = up_lvl - spot
@@ -526,24 +603,44 @@ def send_morning_heartbeat(cycle: dict, ctx: Ctx) -> None:
     up_status = "🚨 BREACHED" if up_rem_pts <= 0 else f"<code>{up_rem_pts:,.1f} pts</code> (<code>{up_rem_pct:.2f}%</code>) away"
     dn_status = "🚨 BREACHED" if dn_rem_pts <= 0 else f"<code>{dn_rem_pts:,.1f} pts</code> (<code>{dn_rem_pct:.2f}%</code>) away"
 
-    msg = (
-        f"☀️ <b>ARGON D35 | MORNING HEARTBEAT</b>\n"
-        f"📅 <code>{today_str}</code> · <b>DAY {cycle_day} / 28</b> (<code>{rule_badge}</code>)\n"
-        f"{DIVIDER}\n"
-        f"📊 <b>SPOT &amp; DISTANCE FROM ANCHOR</b>\n"
-        f"• <b>Live Spot:</b> <code>{spot:,.2f}</code> (<b><code>{move_pct:+.2f}%</code></b> from Anchor)\n"
-        f"• <b>Fixed Anchor:</b> <b><code>{a:,}</code></b> 🔒\n"
-        f"\n"
-        f"🎯 <b>BREACH PROXIMITY (<code>±{breach_pct:.2f}%</code>)</b>\n"
-        f"🔺 <b>Upper (<code>{up_lvl:,.1f}</code>):</b> {up_status}\n"
-        f"🔻 <b>Lower (<code>{dn_lvl:,.1f}</code>):</b> {dn_status}\n"
-        f"\n"
-        f"📌 <b>ACTIVE DIAGONAL LEGS</b>\n"
-        f"🔴 <b>SELL:</b> <code>{L['ce_sell']:,} CE</code> &amp; <code>{L['pe_sell']:,} PE</code> (<code>{cur_dm}</code>)\n"
-        f"🟢 <b>BUY:</b>  <code>{L['ce_buy']:,} CE</code> &amp; <code>{L['pe_buy']:,} PE</code> (<code>{nxt_dm}</code>)\n"
-        f"🗓️ <b>T-1 Exit:</b> <code>{fmt_d(cycle['t1_exit'])}</code> (<code>15:15 IST</code>)"
-    )
-    send_once(ctx.cache, CACHE_FILE, hb_key, msg, priority="low", tags="sunny")
+    lines = [
+        f"☀️ <b>ARGON D35 | MORNING HEARTBEAT</b>",
+        f"📅 <code>{today_str}</code> · <b>DAY {cycle_day} / 28</b> (<code>{rule_badge}</code>)",
+        DIVIDER,
+        f"📊 <b>SPOT &amp; DISTANCE FROM ANCHOR</b>",
+        f"• <b>Live Spot:</b> <code>{spot:,.2f}</code> (<b><code>{move_pct:+.2f}%</code></b> from Anchor)",
+        f"• <b>Active Anchor:</b> <b><code>{a:,.0f}</code></b> 🔒",
+        "",
+        f"🎯 <b>ACTIVE BREACH PROXIMITY (<code>±{breach_pct:.2f}%</code>)</b>",
+        f"🔺 <b>Upper (<code>{up_lvl:,.1f}</code>):</b> {up_status}",
+        f"🔻 <b>Lower (<code>{dn_lvl:,.1f}</code>):</b> {dn_status}",
+    ]
+
+    if is_w1:
+        lines.extend([
+            f"🔄 <i>W2–W4 3.75% Roadmap: <code>{w2_up:,.1f}</code> (<code>{L['cal_up']:,} CE</code>) | <code>{w2_dn:,.1f}</code> (<code>{L['cal_dn']:,} PE</code>)</i>",
+        ])
+
+    lines.extend([
+        "",
+        f"📌 <b>LIVE POSITIONS ({'ACTUAL EXECUTED' if has_active_override(cycle) else 'MODEL'})</b>",
+        f"🔴 <b>SELL:</b> <code>{L['ce_sell']:,} CE</code> &amp; <code>{L['pe_sell']:,} PE</code> (<code>{cur_dm}</code>)",
+        f"🟢 <b>BUY:</b>  <code>{L['ce_buy']:,} CE</code> &amp; <code>{L['pe_buy']:,} PE</code> (<code>{nxt_dm}</code>)",
+    ])
+
+    if has_active_override(cycle):
+        mtm = fetch_live_mtm(ACTUAL_TRADE_OVERRIDE["legs"])
+        if mtm is not None:
+            tot = mtm["total_pnl"]
+            icon = "🟢" if tot >= 0 else "🔴"
+            lines.append(f"💰 <b>Live MTM P&amp;L:</b> {icon} <b><code>₹{tot:+,.2f}</code></b>")
+            for lg in mtm["legs"]:
+                lines.append(
+                    f"   • <code>{lg['strike']:,} {lg['opt']}</code>: Avg <code>₹{lg['avg_px']:.2f}</code> → <code>₹{lg['ltp']:.2f}</code> (<code>₹{lg['pnl']:+,.0f}</code>)"
+                )
+
+    lines.append(f"🗓️ <b>T-1 Exit:</b> <code>{fmt_d(cycle['t1_exit'])}</code> (<code>15:15 IST</code>)")
+    send_once(ctx.cache, CACHE_FILE, hb_key, "\n".join(lines), priority="low", tags="sunny")
 
 
 # ==============================================================================
@@ -633,7 +730,7 @@ def day_extremes(cycle: dict, d: date, bars: list) -> Optional[tuple]:
 
 
 def apply_rules(cycle: dict, d: date, ext: tuple, ctx: Ctx, spot: Optional[float], late: bool) -> str:
-    anchor = cycle["anchor"]
+    anchor = get_effective_anchor(cycle)
     hi, lo = ext
     up = (hi - anchor) / anchor * 100.0
     dn = (anchor - lo) / anchor * 100.0
@@ -643,8 +740,16 @@ def apply_rules(cycle: dict, d: date, ext: tuple, ctx: Ctx, spot: Optional[float
     is_w1 = (not cycle["is_w2_redeploy"]) and day_num <= W1_DAYS
     late_tag = f"⏳ <i>Replay of {fmt_d(d.isoformat())}</i>\n" if late else ""
     spot_line = f"• <b>Live Spot:</b> <code>{spot:,.2f}</code>\n" if spot else ""
-    L = levels(anchor)
+    L = levels(anchor, cycle)
     cur_dm, nxt_dm = fmt_dm(cycle["cur_monthly"]), fmt_dm(cycle["next_monthly"])
+
+    mtm_line = ""
+    if has_active_override(cycle) and not late:
+        mtm = fetch_live_mtm(ACTUAL_TRADE_OVERRIDE["legs"])
+        if mtm is not None:
+            tot = mtm["total_pnl"]
+            icon = "🟢" if tot >= 0 else "🔴"
+            mtm_line = f"• <b>Live MTM P&amp;L:</b> {icon} <b><code>₹{tot:+,.2f}</code></b>\n"
 
     if is_w1:
         if max(up, dn) >= W1_BREACH_PCT:
@@ -658,8 +763,9 @@ def apply_rules(cycle: dict, d: date, ext: tuple, ctx: Ctx, spot: Optional[float
                 f"📅 <code>{fmt_d(d.isoformat()).upper()}</code> · <b>DAY {day_num}</b>\n"
                 f"{DIVIDER}\n"
                 f"{spot_line}"
+                f"{mtm_line}"
                 f"• <b>Day High / Low:</b> <code>{hi:,.1f}</code> (<code>{up:+.2f}%</code>) / <code>{lo:,.1f}</code> (<code>{-dn:+.2f}%</code>)\n"
-                f"• <b>Fixed Anchor:</b> <code>{anchor:,}</code>\n"
+                f"• <b>Active Anchor:</b> <code>{anchor:,.0f}</code>\n"
                 f"• <b>Breach Side:</b> {arrow} <b>{side}</b> (Short <code>{leg}</code>)\n"
                 f"{DIVIDER}\n"
                 f"👉 <b>ACTION:</b> Square off all 4 Argon legs immediately.\n"
@@ -689,7 +795,8 @@ def apply_rules(cycle: dict, d: date, ext: tuple, ctx: Ctx, spot: Optional[float
                 f"📅 <code>{fmt_d(d.isoformat()).upper()}</code> · <b>DAY {day_num}</b>\n"
                 f"{DIVIDER}\n"
                 f"{spot_line}"
-                f"• <b>Breach Extreme:</b> <code>{extreme:,.1f}</code> (<code>{pct:+.2f}%</code> vs Anchor <code>{anchor:,}</code>)\n"
+                f"{mtm_line}"
+                f"• <b>Breach Extreme:</b> <code>{extreme:,.1f}</code> (<code>{pct:+.2f}%</code> vs Anchor <code>{anchor:,.0f}</code>)\n"
                 f"• <b>Direction:</b> {arrow}\n"
                 f"{DIVIDER}\n"
                 f"1️⃣ <b>Adjust Breached {SELL_PCT:.1f}% Leg:</b>\n"
@@ -752,7 +859,7 @@ def live_check(cycle: dict, ctx: Ctx) -> None:
         log(f"Newest bar is {lag_min:.0f} min old; skipping live check.")
         return
     spot = bars[-1].c
-    anchor = cycle["anchor"]
+    anchor = get_effective_anchor(cycle)
     start = cd(cycle, "start_day")
     day_num = trading_day_index(start, ctx.today, ctx.holidays)
     rule = "W1" if (not cycle["is_w2_redeploy"] and day_num <= W1_DAYS) else "W2+"
@@ -769,7 +876,7 @@ def live_check(cycle: dict, ctx: Ctx) -> None:
     row["day_low_pct"] = round((lo - anchor) / anchor * 100.0, 2)
     row["result"] = apply_rules(cycle, ctx.today, ext, ctx, spot=spot, late=False)
     append_csv(EVAL_FILE, EVAL_FIELDS, row)
-    log(f"{rule} day {day_num} | spot {spot:.1f} anchor {anchor} | "
+    log(f"{rule} day {day_num} | spot {spot:.1f} anchor {anchor:.0f} | "
         f"high {row['day_high_pct']:+.2f}% low {row['day_low_pct']:+.2f}% | {row['result']}")
 
 
