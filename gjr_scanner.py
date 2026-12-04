@@ -2,27 +2,16 @@
 """
 GJR2 BREAKOUT scanner (PAPER TRADE) for Nifty 50 options, using the Upstox API.
 
-Modes
------
+Modes:
   python gjr_scanner.py scan      # default. Run every ~5 min; acts only 10:20-13:00 IST
   python gjr_scanner.py resolve   # run once after 15:20 IST; simulates exits for open paper trades
-
-Required env vars : UPSTOX_ACCESS_TOKEN, NTFY_TOPIC
-Optional env vars : TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
-
-Files written (commit/cache these if you run on a stateless runner):
-  gjr_state.json      daily alert lock + cached GJR vol
-  gjr_trades.json     paper trades (OPEN / CLOSED)
-  gjr_eval_log.csv    one row per scan evaluation (for measuring filter pass-rates)
-  gjr_results.csv     one row per closed paper trade
-
-This is alert/paper-trading software, not financial advice. Nothing here has been
-backtested; use the logs to forward-test before risking money.
 """
 import csv
+import html
 import json
 import math
 import os
+import re
 import sys
 from datetime import date, datetime, time as dtime, timedelta
 from typing import NamedTuple, Optional
@@ -38,48 +27,42 @@ import requests
 IST = ZoneInfo("Asia/Kolkata")
 BASE_URL = "https://api.upstox.com"
 NIFTY_KEY = "NSE_INDEX|Nifty 50"
-NIFTY_ENC = quote(NIFTY_KEY, safe="")  # -> NSE_INDEX%7CNifty%2050
+NIFTY_ENC = quote(NIFTY_KEY, safe="")
 
-# --- scan window / opening range --------------------------------------------
 SCAN_START = dtime(10, 20)
 SCAN_END = dtime(13, 0)
 ORB_START = dtime(9, 15)
-ORB_END = dtime(10, 15)        # range = bars starting 09:15 .. 10:14 (ends 10:15)
-ORB_MIN_BARS = 50              # abort if the opening range data has gaps
-BREAK_BUFFER = 0.001           # close must be 0.1% beyond the range edge
-FRESH_MAX_MIN = 15             # cross must be <= this many minutes old.
-                               # Keep >= 2x your cron interval (GitHub cron is often late).
-MAX_DATA_LAG_MIN = 5           # skip if the newest 1m bar is older than this
+ORB_END = dtime(10, 15)
+ORB_MIN_BARS = 50
+BREAK_BUFFER = 0.001
+FRESH_MAX_MIN = 15
+MAX_DATA_LAG_MIN = 5
 
-# --- filters / contract selection -------------------------------------------
-VOL_RATIO = 0.95               # need GJR vol >= VOL_RATIO * ATM IV
-MIN_DTE_DAYS = 1               # skip 0DTE: expiry must be >= today + this
-ITM_OFFSET = 100               # buy CE at ATM-100, PE at ATM+100
-LOT_SIZE = 65                  # only scales GEX; does not change its sign
-ATM_IV_MAX_DIST = 100          # nearest strike with valid IV must be within this many points
-GEX_BAND_PCT = 5.0             # logged-only "banded" GEX uses strikes within +/-5% of spot
-LOG_FILTERS_EVERY_RUN = True   # True: evaluate + log chain/vol every run (better stats)
-                               # False: only fetch chain/vol when a fresh cross exists
+VOL_RATIO = 0.95
+MIN_DTE_DAYS = 1
+ITM_OFFSET = 100
+LOT_SIZE = 65
+ATM_IV_MAX_DIST = 100
+GEX_BAND_PCT = 5.0
+LOG_FILTERS_EVERY_RUN = True
 
-# --- GJR-GARCH(1,1) parameters (hardcoded, NOT fitted) ------------------------
 G_OMEGA, G_ALPHA, G_GAMMA, G_BETA = 2.5e-6, 0.04, 0.12, 0.86
 
-# --- paper-trade exit rules / cost assumptions (all adjustable) -----------------
-SL_PCT = 0.25                  # stop loss: -25% from entry
-TRAIL_ACTIVATE = 0.35          # trailing activates once price is +35% from entry
-TRAIL_GIVEBACK = 0.15          # then stop trails 15% below the running peak (ASSUMPTION)
-TIME_STOP_MIN = 60             # exit 60 minutes after entry
+SL_PCT = 0.25
+TRAIL_ACTIVATE = 0.35
+TRAIL_GIVEBACK = 0.15
+TIME_STOP_MIN = 60
 HARD_EXIT = dtime(15, 15)
-SLIPPAGE_PCT = 0.5             # per side, on option premium
-COST_POINTS = 1.5              # round-trip brokerage+taxes per unit, in premium points (rough)
+SLIPPAGE_PCT = 0.5
+COST_POINTS = 1.5
 RESOLVE_AFTER = dtime(15, 20)
 
-# --- files -----------------------------------------------------------------
 STATE_FILE = "gjr_state.json"
 TRADES_FILE = "gjr_trades.json"
 EVAL_FILE = "gjr_eval_log.csv"
 RESULTS_FILE = "gjr_results.csv"
 DAILY_KEY = "GJR2_DAILY_TRADE"
+DIVIDER = "────────────────────"
 
 UPSTOX_TOKEN = os.environ.get("UPSTOX_ACCESS_TOKEN", "").strip()
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
@@ -149,8 +132,13 @@ def sign_str(x: Optional[float]) -> str:
     return "NEG" if x < 0 else "POS"
 
 
+def strip_html(text: str) -> str:
+    clean = re.sub(r"<[^>]+>", "", text)
+    return html.unescape(clean)
+
+
 # ==============================================================================
-# STATE (daily alert lock) AND NOTIFICATIONS
+# STATE & NOTIFICATIONS (Telegram HTML + clean ntfy text)
 # ==============================================================================
 def load_state(today_str: str) -> dict:
     data = read_json(STATE_FILE, {})
@@ -165,28 +153,32 @@ def save_state(state: dict) -> None:
     write_json(STATE_FILE, state)
 
 
-def send_telegram(title: str, message: str) -> bool:
+def send_telegram(html_message: str) -> bool:
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
         return False
     try:
         r = requests.post(
             f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
-            json={"chat_id": TG_CHAT_ID, "text": f"{title}\n{message}"},
+            json={
+                "chat_id": TG_CHAT_ID,
+                "text": html_message,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
             timeout=15,
         )
         log(f"Telegram status={r.status_code}")
         return r.status_code == 200
     except Exception as e:
-        # Print only the type: requests errors can embed the URL, which contains the bot token.
         log(f"Telegram error: {type(e).__name__}")
         return False
 
 
-def send_ntfy(title: str, message: str, priority: str, tags: str) -> bool:
+def send_ntfy(title: str, plain_message: str, priority: str, tags: str) -> bool:
     try:
         r = requests.post(
             f"https://ntfy.sh/{NTFY_TOPIC}",
-            data=message.encode("utf-8"),
+            data=plain_message.encode("utf-8"),
             headers={"Title": title, "Priority": priority, "Tags": tags},
             timeout=15,
         )
@@ -197,20 +189,19 @@ def send_ntfy(title: str, message: str, priority: str, tags: str) -> bool:
         return False
 
 
-def notify(title: str, message: str, priority: str = "default", tags: str = "chart_with_upwards_trend") -> bool:
-    """True if at least one channel actually delivered."""
-    ntfy_ok = send_ntfy(title, message, priority, tags)
-    tg_ok = send_telegram(title, message)
+def notify(ntfy_title: str, html_message: str, priority: str = "default", tags: str = "chart_with_upwards_trend") -> bool:
+    plain = strip_html(html_message)
+    ntfy_ok = send_ntfy(ntfy_title, plain, priority, tags)
+    tg_ok = send_telegram(html_message)
     return ntfy_ok or tg_ok
 
 
-def send_once(state: dict, key: str, title: str, message: str,
+def send_once(state: dict, key: str, ntfy_title: str, html_message: str,
               priority: str = "urgent", tags: str = "rocket") -> bool:
-    """Send and lock `key` for the day. Lock is set only if delivery succeeded."""
     if key in state["sent"]:
         log(f"Already sent today: {key}")
         return False
-    if notify(title, message, priority, tags):
+    if notify(ntfy_title, html_message, priority, tags):
         state["sent"].append(key)
         save_state(state)
         return True
@@ -222,7 +213,6 @@ def send_once(state: dict, key: str, title: str, message: str,
 # UPSTOX API
 # ==============================================================================
 def api_get(path: str, params: Optional[dict] = None, timeout: int = 20) -> Optional[dict]:
-    """GET helper. Raises AuthError on 401/403; returns None on any other failure."""
     try:
         r = requests.get(BASE_URL + path, headers=HEADERS, params=params, timeout=timeout)
     except requests.RequestException as e:
@@ -241,7 +231,6 @@ def api_get(path: str, params: Optional[dict] = None, timeout: int = 20) -> Opti
 
 
 def parse_candles(raw) -> list:
-    """Upstox candles: [timestamp, open, high, low, close, volume, oi], newest first."""
     bars = []
     for c in raw or []:
         try:
@@ -267,7 +256,6 @@ def get_nse_holidays() -> set:
 
 
 def get_target_expiry(today: date) -> Optional[date]:
-    """Nearest expiry that is at least MIN_DTE_DAYS away (skips 0DTE)."""
     js = api_get("/v2/option/contract", params={"instrument_key": NIFTY_KEY})
     if not js:
         return None
@@ -294,7 +282,6 @@ def fetch_option_chain(expiry: date) -> list:
 
 
 def compute_gjr_vol(today: date) -> Optional[float]:
-    """Annualised GJR-GARCH(1,1) vol from daily closes. None on any failure (no fake fallback)."""
     from_dt = (today - timedelta(days=400)).isoformat()
     to_dt = (today - timedelta(days=1)).isoformat()
     js = api_get(f"/v3/historical-candle/{NIFTY_ENC}/days/1/{to_dt}/{from_dt}")
@@ -316,7 +303,6 @@ def compute_gjr_vol(today: date) -> Optional[float]:
 
 
 def get_gjr_vol(state: dict, today: date) -> Optional[float]:
-    """Daily history only changes once a day, so compute once and cache in state."""
     if state.get("gjr_vol"):
         return float(state["gjr_vol"])
     vol = compute_gjr_vol(today)
@@ -327,7 +313,6 @@ def get_gjr_vol(state: dict, today: date) -> Optional[float]:
 
 
 def analyse_chain(chain: list, spot: float) -> dict:
-    """Extract per-strike legs, ATM IV and net GEX (sign is what the strategy uses)."""
     by_strike = {}
     iv_candidates = []
     net_gex = 0.0
@@ -370,11 +355,6 @@ def analyse_chain(chain: list, spot: float) -> dict:
 # SIGNAL LOGIC
 # ==============================================================================
 def find_latest_cross(closed_post_bars: list, orb_hi: float, orb_lo: float):
-    """
-    Walk CLOSED bars after the opening range and return (direction, bar) for the most recent bar
-    whose close moved from 'inside' (or the other side) to beyond the buffered range edge.
-    direction: +1 up, -1 down. Returns None if there has been no cross.
-    """
     up_trig = orb_hi * (1.0 + BREAK_BUFFER)
     dn_trig = orb_lo * (1.0 - BREAK_BUFFER)
     prev = 0
@@ -428,7 +408,7 @@ def run_scan() -> None:
         return
     orb_hi = max(b.h for b in orb_bars)
     orb_lo = min(b.l for b in orb_bars)
-    spot = bars[-1].c  # live price (last bar may still be forming)
+    spot = bars[-1].c
 
     ev = {"ts": now.isoformat(timespec="seconds"), "spot": round(spot, 2),
           "orb_hi": round(orb_hi, 2), "orb_lo": round(orb_lo, 2)}
@@ -438,7 +418,6 @@ def run_scan() -> None:
         append_csv(EVAL_FILE, EVAL_FIELDS, ev)
         log(f"{decision}: {reason} | spot {spot:.1f} ORB [{orb_lo:.1f}, {orb_hi:.1f}]")
 
-    # ---- fresh-cross detection (closed bars only) ----------------------------
     closed_post = [b for b in bars
                    if b.ts.time() >= ORB_END and b.ts + timedelta(minutes=1) <= now]
     cross = find_latest_cross(closed_post, orb_hi, orb_lo)
@@ -458,7 +437,6 @@ def run_scan() -> None:
         elif not holding:
             cross_reason = "BREAKOUT_FAILED"
 
-    # ---- filters (chain + vol) ----------------------------------------------
     exp = None
     info = None
     gjr_vol = None
@@ -492,7 +470,6 @@ def run_scan() -> None:
     if not gex_ok:
         return done("NO_SIGNAL", "GEX_FILTER")
 
-    # ---- contract selection -----------------------------------------------------
     atm_50 = int(round(spot / 50.0)) * 50
     side = "CE" if direction > 0 else "PE"
     strike = atm_50 - ITM_OFFSET if direction > 0 else atm_50 + ITM_OFFSET
@@ -502,18 +479,29 @@ def run_scan() -> None:
         return done("NO_SIGNAL", "NO_PREMIUM")
     ev.update(strike=strike, ltp=leg["ltp"], bid=leg["bid"], ask=leg["ask"])
 
-    edge_txt = f"above ORB high {orb_hi:.1f}" if direction > 0 else f"below ORB low {orb_lo:.1f}"
-    action = "BUY CALL" if direction > 0 else "BUY PUT"
+    is_up = direction > 0
+    header = "🚀 <b>GJR2 BREAKOUT | BUY CALL (PAPER)</b>" if is_up else "📉 <b>GJR2 BREAKOUT | BUY PUT (PAPER)</b>"
+    edge_txt = f"🔺 Above ORB High <code>{orb_hi:,.1f}</code>" if is_up else f"🔻 Below ORB Low <code>{orb_lo:,.1f}</code>"
+    exp_str = f"{exp:%d %b}".upper()
+
     msg = (
-        f"{action} (PAPER): {strike} {side} ({exp:%d-%b})\n"
-        f"Spot {spot:.1f} | fresh break {edge_txt} (09:15-10:15 range), "
-        f"bar {cross_bar.ts:%H:%M} closed {ev['cross_age_min']:.0f} min ago\n"
-        f"GJR vol {gjr_vol*100:.1f}% vs ATM IV {info['atm_iv']*100:.1f}% | Net GEX negative\n"
-        f"LTP ~Rs {leg['ltp']:.1f} (bid {leg['bid']:.1f} / ask {leg['ask']:.1f})\n"
-        f"Paper rules: SL -{SL_PCT*100:.0f}% | trail after +{TRAIL_ACTIVATE*100:.0f}% | "
-        f"time stop {TIME_STOP_MIN}m | hard exit {HARD_EXIT:%H:%M} IST"
+        f"{header}\n"
+        f"📅 <code>{today:%d %b %Y}</code> · <code>{now:%H:%M} IST</code>\n"
+        f"{DIVIDER}\n"
+        f"🎯 <b>CONTRACT:</b> <b><code>{strike:,} {side}</code></b> (<code>{exp_str}</code>)\n"
+        f"💵 <b>LTP:</b> <code>₹{leg['ltp']:.1f}</code> (Bid <code>{leg['bid']:.1f}</code> / Ask <code>{leg['ask']:.1f}</code>)\n"
+        f"{DIVIDER}\n"
+        f"📊 <b>BREAKOUT &amp; REGIME</b>\n"
+        f"• <b>Spot:</b> <code>{spot:,.1f}</code> ({edge_txt})\n"
+        f"• <b>Cross Bar:</b> <code>{cross_bar.ts:%H:%M}</code> (<code>{ev['cross_age_min']:.0f}m</code> ago)\n"
+        f"• <b>Volatility:</b> GJR <code>{gjr_vol*100:.1f}%</code> vs IV <code>{info['atm_iv']*100:.1f}%</code> ✅\n"
+        f"• <b>Dealer Gamma:</b> Net GEX Negative ✅\n"
+        f"{DIVIDER}\n"
+        f"🛡️ <b>PAPER EXIT RULES</b>\n"
+        f"• <b>SL:</b> <code>-{SL_PCT*100:.0f}%</code> | <b>Trail:</b> after <code>+{TRAIL_ACTIVATE*100:.0f}%</code>\n"
+        f"• <b>Time Stop:</b> <code>{TIME_STOP_MIN}m</code> | <b>Hard Exit:</b> <code>{HARD_EXIT:%H:%M} IST</code>"
     )
-    tags = "rocket" if direction > 0 else "chart_with_downwards_trend"
+    tags = "rocket" if is_up else "chart_with_downwards_trend"
     if not send_once(state, DAILY_KEY, "GJR2 BREAKOUT", msg, "urgent", tags):
         return done("ERROR", "ALERT_NOT_SENT")
 
@@ -526,6 +514,7 @@ def run_scan() -> None:
         "status": "OPEN", "attempts": 0,
     })
     write_json(TRADES_FILE, trades)
+    action = "BUY CALL" if is_up else "BUY PUT"
     done("SIGNAL", f"{action} {strike} {side}")
 
 
@@ -533,12 +522,6 @@ def run_scan() -> None:
 # PAPER-TRADE RESOLVER
 # ==============================================================================
 def simulate_paper_trade(bars: list, signal_ts: datetime) -> Optional[dict]:
-    """
-    Entry: open of the first 1m bar starting after the signal minute (assumes ~1 minute to act),
-           plus SLIPPAGE_PCT.
-    Exits (checked bar by bar, conservative: stop is tested before the bar's high is credited):
-           hard exit, time stop, stop-loss, trailing stop (after +TRAIL_ACTIVATE).
-    """
     entry_min = signal_ts.replace(second=0, microsecond=0) + timedelta(minutes=1)
     path = [b for b in bars if b.ts >= entry_min]
     if not path:
@@ -566,7 +549,7 @@ def simulate_paper_trade(bars: list, signal_ts: datetime) -> Optional[dict]:
         if trail_on:
             stop = max(stop, peak * (1.0 - TRAIL_GIVEBACK))
         stop_name = "TRAIL_STOP" if trail_on else "STOP_LOSS"
-        if b.o <= stop:            # gapped through the stop
+        if b.o <= stop:
             exit_px, exit_ts, reason = b.o, b.ts, stop_name
             break
         if b.l <= stop:
@@ -657,14 +640,18 @@ def resolve_paper_trades() -> None:
         t.update(res)
         t["status"] = "CLOSED"
         append_csv(RESULTS_FILE, RESULT_FIELDS, t)
-        notify(
-            "GJR2 PAPER RESULT",
-            f"{t['strike']} {t['side']} ({t['expiry']}): {t['exit_reason']}\n"
-            f"Entry {t['entry_px']} -> Exit {t['exit_px']} | P&L {t['pnl_pct']:+.1f}% "
-            f"(Rs {t['pnl_rs_per_lot']:+.0f}/lot)\n"
-            f"Peak {t['mfe_pct']:+.1f}% | Worst {t['mae_pct']:+.1f}% | Held {t['minutes_held']}m",
-            priority="low", tags="memo",
+        pnl_icon = "🟢" if t["pnl_pct"] >= 0 else "🔴"
+        res_msg = (
+            f"📝 <b>GJR2 PAPER RESULT</b>\n"
+            f"🎯 <b><code>{t['strike']:,} {t['side']}</code></b> (<code>{t['expiry']}</code>)\n"
+            f"{DIVIDER}\n"
+            f"• <b>Exit Reason:</b> <code>{t['exit_reason']}</code>\n"
+            f"• <b>Fill:</b> <code>₹{t['entry_px']}</code> → <code>₹{t['exit_px']}</code>\n"
+            f"• <b>Net P&amp;L:</b> {pnl_icon} <b><code>{t['pnl_pct']:+.1f}%</code></b> (<code>₹{t['pnl_rs_per_lot']:+.0f}/lot</code>)\n"
+            f"• <b>Excursion:</b> Peak <code>{t['mfe_pct']:+.1f}%</code> | Worst <code>{t['mae_pct']:+.1f}%</code>\n"
+            f"• <b>Duration:</b> <code>{t['minutes_held']} mins</code>"
         )
+        notify("GJR2 PAPER RESULT", res_msg, priority="low", tags="memo")
         log(f"{t['id']}: closed {t['exit_reason']} {t['pnl_pct']:+.1f}%")
 
     write_json(TRADES_FILE, trades)
@@ -690,9 +677,11 @@ def main() -> int:
     except AuthError as e:
         log(str(e))
         state = load_state(datetime.now(IST).date().isoformat())
-        send_once(state, "AUTH_FAIL", "GJR2 SCANNER: UPSTOX AUTH FAILED",
-                  f"{e}\nAccess tokens expire daily. Refresh UPSTOX_ACCESS_TOKEN.",
-                  priority="high", tags="warning")
+        send_once(
+            state, "AUTH_FAIL", "GJR2 SCANNER: UPSTOX AUTH FAILED",
+            f"🔑 <b>GJR2 | UPSTOX AUTH FAILED</b>\n{html.escape(str(e))}\nRefresh <code>UPSTOX_ACCESS_TOKEN</code>.",
+            priority="high", tags="warning",
+        )
     return 0
 
 
