@@ -3,7 +3,7 @@ name: AaraQuant Separate Strategy Scanners
 on:
   workflow_dispatch:
   schedule:
-    # Runs every 5 minutes during NSE market hours (09:15 to 15:30 IST), Mon-Fri
+    # Backup schedule (primary trigger is cron-job.org every 5 mins during NSE hours)
     - cron: "*/5 3-10 * * 1-5"
 
 permissions:
@@ -17,46 +17,58 @@ jobs:
   argon-d35-scanner:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
+      - name: Checkout Repository
+        uses: actions/checkout@v6
+
+      - name: Set Up Python 3.11
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
-      - run: pip install requests
-      - name: Run Argon D35 Scanner
+
+      - name: Install Dependencies
+        run: pip install requests
+
+      - name: Run Argon D35 Scanner & Live MTM Tracker
         env:
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python argon_scanner.py scan
+
       - name: Save Argon Cycle State & Logs
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add argon_cycle.json argon_cache.json argon_eval_log.csv || true
-          git diff --staged --quiet || (git commit -m "Update argon cycle state" && git pull --rebase && git push)
+          git diff --staged --quiet || (git commit -m "Update argon cycle state and logs" && git pull --rebase && git push)
 
   gjr2-breakout-scanner:
     needs: argon-d35-scanner
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
+      - name: Checkout Repository
+        uses: actions/checkout@v6
+
+      - name: Set Up Python 3.11
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
-      - run: pip install requests numpy
-      - name: Run GJR2 Scan & Post-Market Paper Resolver
+
+      - name: Install Dependencies
+        run: pip install requests numpy
+
+      - name: Run GJR2 Multi-Index Scanner & Live Paper MTM Engine
         env:
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: |
-          python gjr_scanner.py scan
-          python gjr_scanner.py resolve
-      - name: Save GJR2 State & Paper Trade Logs
+        run: python gjr_scanner.py scan
+
+      - name: Save GJR2 State, Open Positions & Paper Results
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add gjr_state.json gjr_trades.json gjr_eval_log.csv gjr_results.csv || true
-          git diff --staged --quiet || (git commit -m "Update gjr2 state and paper logs" && git pull --rebase && git push)
+          git diff --staged --quiet || (git commit -m "Update gjr2 state and paper trade logs" && git pull --rebase && git push)
