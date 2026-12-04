@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """
 GJR2 BREAKOUT scanner & live paper-trade tracker for NIFTY 50 & BANKNIFTY options.
-
-Modes:
-  python gjr_scanner.py scan      # Run every ~5 min (09:15 - 15:30 IST): scans entries, tracks live MTM milestones/exits, sends evening report
-  python gjr_scanner.py resolve   # Optional manual/fallback resolver
+Supports up to 1 CE + 1 PE paper trade per index per day (sequentially, never overlapping)
+and tags Trade #1 vs Trade #2 in gjr_results.csv for month-end statistical comparison.
 """
 import csv
 import html
@@ -52,7 +50,7 @@ BASE_URL = "https://api.upstox.com"
 MARKET_OPEN = dtime(9, 15)
 MARKET_CLOSE = dtime(15, 32)
 SCAN_START = dtime(10, 20)
-SCAN_END = dtime(13, 0)
+SCAN_END = dtime(14, 15)        # Extended to 14:15 IST to capture afternoon reversal breakouts
 ORB_START = dtime(9, 15)
 ORB_END = dtime(10, 15)
 ORB_MIN_BARS = 50
@@ -387,7 +385,7 @@ def analyse_chain(chain: list, spot: float, lot_size: int, max_iv_dist: int) -> 
 
 
 # ==============================================================================
-# SIGNAL ENTRY SCANNER (PER INDEX)
+# SIGNAL ENTRY SCANNER (UP TO 1 CE + 1 PE PER INDEX PER DAY, NO OVERLAP)
 # ==============================================================================
 def find_latest_cross(closed_post_bars: list, orb_hi: float, orb_lo: float):
     up_trig = orb_hi * (1.0 + BREAK_BUFFER)
@@ -410,9 +408,19 @@ EVAL_FIELDS = [
 
 
 def scan_index_entry(idx_code: str, cfg: dict, state: dict, now: datetime, today: date) -> None:
-    daily_key = f"GJR2_DAILY_TRADE_{idx_code}"
-    if daily_key in state["sent"]:
-        log(f"[{idx_code}] Daily paper trade already taken today.")
+    trades = read_json(TRADES_FILE, [])
+    today_idx_trades = [t for t in trades if t.get("date") == today.isoformat() and t.get("index") == idx_code]
+
+    # Guard 1: Never open a second position on the same index while one is still OPEN
+    if any(t.get("status") == "OPEN" for t in today_idx_trades):
+        log(f"[{idx_code}] Active paper trade still OPEN; waiting for exit before scanning next direction.")
+        return
+
+    # Guard 2: Max 1 CE + 1 PE per index per day (2 trades max per index)
+    ce_done = f"GJR2_TRADE_{idx_code}_CE" in state["sent"]
+    pe_done = f"GJR2_TRADE_{idx_code}_PE" in state["sent"]
+    if ce_done and pe_done:
+        log(f"[{idx_code}] Both CE and PE paper trades already taken today.")
         return
 
     inst_key = cfg["key"]
@@ -458,6 +466,10 @@ def scan_index_entry(idx_code: str, cfg: dict, state: dict, now: datetime, today
             cross_reason = "STALE_CROSS"
         elif not holding:
             cross_reason = "BREAKOUT_FAILED"
+        elif direction > 0 and ce_done:
+            cross_reason = "CE_ALREADY_TRADED_TODAY"
+        elif direction < 0 and pe_done:
+            cross_reason = "PE_ALREADY_TRADED_TODAY"
 
     exp = None
     info = None
@@ -495,6 +507,10 @@ def scan_index_entry(idx_code: str, cfg: dict, state: dict, now: datetime, today
     step = cfg["step"]
     atm = int(round(spot / float(step))) * step
     side = "CE" if direction > 0 else "PE"
+    side_key = f"GJR2_TRADE_{idx_code}_{side}"
+    trade_seq = len(today_idx_trades) + 1
+    trade_tag = f"TRADE_{trade_seq}"
+
     strike = atm - cfg["itm_offset"] if direction > 0 else atm + cfg["itm_offset"]
     leg = info["by_strike"].get(strike, {}).get(side)
     if not leg or leg["ltp"] <= 0:
@@ -512,9 +528,9 @@ def scan_index_entry(idx_code: str, cfg: dict, state: dict, now: datetime, today
 
     is_up = direction > 0
     header = (
-        f"🚀 <b>GJR2 {idx_code} | BUY CALL (PAPER ENTRY)</b>"
+        f"🚀 <b>GJR2 {idx_code} | BUY CALL (#{trade_seq} PAPER)</b>"
         if is_up
-        else f"📉 <b>GJR2 {idx_code} | BUY PUT (PAPER ENTRY)</b>"
+        else f"📉 <b>GJR2 {idx_code} | BUY PUT (#{trade_seq} PAPER)</b>"
     )
     edge_txt = f"🔺 Above ORB High <code>{orb_hi:,.1f}</code>" if is_up else f"🔻 Below ORB Low <code>{orb_lo:,.1f}</code>"
     exp_str = f"{exp:%d %b}".upper()
@@ -522,7 +538,7 @@ def scan_index_entry(idx_code: str, cfg: dict, state: dict, now: datetime, today
 
     msg = (
         f"{header}\n"
-        f"📅 <code>{today:%d %b %Y}</code> · <code>{now:%H:%M} IST</code>\n"
+        f"📅 <code>{today:%d %b %Y}</code> · <code>{now:%H:%M} IST</code> (<code>{trade_tag}</code>)\n"
         f"{DIVIDER}\n"
         f"🎯 <b>CONTRACT:</b> <b><code>{idx_code} {strike:,} {side}</code></b> (<code>{exp_str}</code> · <code>{lot_sz} qty</code>)\n"
         f"💵 <b>Paper Entry Fill:</b> <b><code>₹{est_entry_px:.2f}</code></b> (LTP <code>₹{leg['ltp']:.1f}</code>)\n"
@@ -540,13 +556,14 @@ def scan_index_entry(idx_code: str, cfg: dict, state: dict, now: datetime, today
         f"• Trail activates at <code>+{TRAIL_ACTIVATE*100:.0f}%</code> | Time Stop: <code>{TIME_STOP_MIN}m</code> | Hard Exit: <code>{HARD_EXIT:%H:%M}</code>"
     )
     tags = "rocket" if is_up else "chart_with_downwards_trend"
-    if not send_once(state, daily_key, f"GJR2 {idx_code} ENTRY", msg, "urgent", tags):
+    if not send_once(state, side_key, f"GJR2 {idx_code} {side} ENTRY", msg, "urgent", tags):
         return done("ERROR", "ALERT_NOT_SENT")
 
-    trades = read_json(TRADES_FILE, [])
     trades.append({
         "id": f"{today.isoformat()}-{idx_code}-{side}",
         "index": idx_code,
+        "trade_seq": trade_seq,
+        "trade_tag": trade_tag,
         "lot_size": lot_sz,
         "date": today.isoformat(),
         "signal_ts": now.isoformat(timespec="seconds"),
@@ -569,21 +586,21 @@ def scan_index_entry(idx_code: str, cfg: dict, state: dict, now: datetime, today
     })
     write_json(TRADES_FILE, trades)
     action = "BUY CALL" if is_up else "BUY PUT"
-    done("SIGNAL", f"{action} {strike} {side}")
+    done("SIGNAL", f"{trade_tag} {action} {strike} {side}")
 
 
 # ==============================================================================
 # LIVE PAPER POSITION TRACKER (MILESTONES, PEAK/WORST MTM & REAL-TIME EXITS)
 # ==============================================================================
 RESULT_FIELDS = [
-    "id", "index", "date", "side", "strike", "expiry", "lot_size", "signal_ts", "entry_ts",
-    "entry_px", "exit_ts", "exit_px", "exit_reason", "pnl_pts", "pnl_pct", "pnl_rs_per_lot",
-    "mfe_pct", "mfe_rs_per_lot", "mae_pct", "mae_rs_per_lot", "minutes_held", "spot", "orb_hi", "orb_lo",
+    "id", "index", "trade_seq", "trade_tag", "date", "side", "strike", "expiry", "lot_size",
+    "signal_ts", "entry_ts", "entry_px", "exit_ts", "exit_px", "exit_reason", "pnl_pts",
+    "pnl_pct", "pnl_rs_per_lot", "mfe_pct", "mfe_rs_per_lot", "mae_pct", "mae_rs_per_lot",
+    "minutes_held", "spot", "orb_hi", "orb_lo",
 ]
 
 
 def evaluate_path(bars: list, signal_ts: datetime, lot_size: int, fallback_entry_px: float) -> Optional[dict]:
-    """Walks 1-minute option bars from signal_ts+1m to current bar, returning live MTM state & exit if triggered."""
     entry_min = signal_ts.replace(second=0, microsecond=0) + timedelta(minutes=1)
     path = [b for b in bars if b.ts >= entry_min]
     if not path:
@@ -676,6 +693,7 @@ def track_open_paper_trades(now: datetime, today: date) -> None:
     changed = False
     for t in open_trades:
         idx_code = t.get("index", "NIFTY")
+        trade_tag = t.get("trade_tag", "TRADE_1")
         lot_size = int(t.get("lot_size", INDICES.get(idx_code, {}).get("lot_size", 65)))
         tdate = date.fromisoformat(t["date"])
         if not t.get("instrument_key"):
@@ -700,14 +718,13 @@ def track_open_paper_trades(now: datetime, today: date) -> None:
         t.setdefault("milestones_hit", [])
         changed = True
 
-        # 1. Check live profit milestones (+10%, +20%, +30%) while open (or crossed before exit)
         for m in MILESTONES:
             if m not in t["milestones_hit"] and ev["mfe_pct"] >= m:
                 t["milestones_hit"].append(m)
                 trail_note = "🔄 <i>Trailing Stop ACTIVE (+35% reached)</i>" if ev["trail_on"] else "🛡️ <i>SL still at -25% (Trail activates at +35%)</i>"
                 ms_msg = (
                     f"🎯 <b>GJR2 {idx_code} | +{m}% TARGET DONE!</b>\n"
-                    f"📌 <b><code>{idx_code} {t['strike']:,} {t['side']}</code></b> (<code>{t['expiry']}</code>)\n"
+                    f"📌 <b><code>{idx_code} {t['strike']:,} {t['side']}</code></b> (<code>{trade_tag}</code>)\n"
                     f"{DIVIDER}\n"
                     f"• <b>Entry Fill:</b> <code>₹{ev['entry_px']:.2f}</code>\n"
                     f"• <b>Peak Reached:</b> <code>₹{ev['peak_px']:.2f}</code> (<b><code>+{ev['mfe_pct']:.1f}%</code></b> | <code>₹{ev['mfe_rs_per_lot']:+.0f}/lot</code>)\n"
@@ -716,7 +733,6 @@ def track_open_paper_trades(now: datetime, today: date) -> None:
                 )
                 notify(f"GJR2 {idx_code}: +{m}% TARGET", ms_msg, priority="high", tags="dart")
 
-        # 2. Check if an exit rule triggered (SL, Trail Stop, Time Stop, or 15:15 Hard Exit)
         if ev["closed"]:
             t.update(ev)
             t["status"] = "CLOSED"
@@ -733,7 +749,7 @@ def track_open_paper_trades(now: datetime, today: date) -> None:
 
             exit_msg = (
                 f"{badge} | <b>GJR2 {idx_code} PAPER CLOSED</b>\n"
-                f"🎯 <b><code>{idx_code} {t['strike']:,} {t['side']}</code></b> (<code>{t['expiry']}</code>)\n"
+                f"🎯 <b><code>{idx_code} {t['strike']:,} {t['side']}</code></b> (<code>{trade_tag}</code>)\n"
                 f"{DIVIDER}\n"
                 f"• <b>Exit Trigger:</b> {reason_label}\n"
                 f"• <b>Entry → Exit:</b> <code>₹{ev['entry_px']:.2f}</code> → <code>₹{ev['exit_px']:.2f}</code> (<code>{ev['minutes_held']}m</code>)\n"
@@ -743,7 +759,7 @@ def track_open_paper_trades(now: datetime, today: date) -> None:
                 f"📉 <b>Max Drawdown (MAE):</b> <code>{ev['mae_pct']:.1f}%</code> (<code>₹{ev['mae_rs_per_lot']:+.0f}/lot</code>)"
             )
             notify(f"GJR2 {idx_code} CLOSED ({ev['pnl_pct']:+.1f}%)", exit_msg, priority="high", tags="checkered_flag")
-            log(f"[{idx_code}] Paper trade closed: {ev['exit_reason']} {ev['pnl_pct']:+.1f}%")
+            log(f"[{idx_code}] {trade_tag} closed: {ev['exit_reason']} {ev['pnl_pct']:+.1f}%")
 
     if changed:
         write_json(TRADES_FILE, trades)
@@ -772,17 +788,18 @@ def send_evening_report(state: dict, now: datetime, today: date) -> None:
         day_rs = 0.0
         for t in today_trades:
             idx = t.get("index", "NIFTY")
+            tag = t.get("trade_tag", "TRADE_1")
             if t.get("status") == "CLOSED":
                 pnl_rs = fnum(t.get("pnl_rs_per_lot"))
                 day_rs += pnl_rs
                 ic = "🟢" if fnum(t.get("pnl_pct")) >= 0 else "🔴"
                 lines.extend([
-                    f"{ic} <b>{idx} <code>{t['strike']:,} {t['side']}</code></b> — <code>{t['exit_reason']}</code>",
+                    f"{ic} <b>{idx} <code>{t['strike']:,} {t['side']}</code></b> (<code>{tag}</code>) — <code>{t['exit_reason']}</code>",
                     f"   • Fill: <code>₹{t['entry_px']}</code> → <code>₹{t['exit_px']}</code> | Net: <b><code>{t['pnl_pct']:+.1f}%</code></b> (<code>₹{pnl_rs:+,.0f}</code>)",
                     f"   • Peak MFE: <code>+{t['mfe_pct']:.1f}%</code> (<code>₹{t['mfe_rs_per_lot']:+,.0f}</code>) | Worst MAE: <code>{t['mae_pct']:.1f}%</code> (<code>₹{t['mae_rs_per_lot']:+,.0f}</code>)",
                 ])
             else:
-                lines.append(f"⏳ <b>{idx} <code>{t['strike']:,} {t['side']}</code></b> — Status: <code>{t.get('status')}</code>")
+                lines.append(f"⏳ <b>{idx} <code>{t['strike']:,} {t['side']}</code></b> (<code>{tag}</code>) — Status: <code>{t.get('status')}</code>")
         lines.append(f"\n💵 <b>Today's Net Paper P&amp;L:</b> <b><code>₹{day_rs:+,.0f}</code></b>")
 
     if all_closed:
@@ -791,11 +808,18 @@ def send_evening_report(state: dict, now: datetime, today: date) -> None:
         tot_rs = sum(fnum(t.get("pnl_rs_per_lot")) for t in all_closed)
         avg_mfe = sum(fnum(t.get("mfe_pct")) for t in all_closed) / tot_trades
         avg_mae = sum(fnum(t.get("mae_pct")) for t in all_closed) / tot_trades
+
+        t1_closed = [t for t in all_closed if int(t.get("trade_seq", 1)) == 1]
+        t2_closed = [t for t in all_closed if int(t.get("trade_seq", 1)) >= 2]
+        t1_rs = sum(fnum(t.get("pnl_rs_per_lot")) for t in t1_closed)
+        t2_rs = sum(fnum(t.get("pnl_rs_per_lot")) for t in t2_closed)
+
         lines.extend([
             DIVIDER,
             f"🏆 <b>CUMULATIVE PAPER TRACK RECORD ({tot_trades} Trades)</b>",
             f"• <b>Win Rate:</b> <code>{wins}/{tot_trades}</code> (<code>{wins/tot_trades*100:.0f}%</code>)",
             f"• <b>Total Net P&amp;L:</b> <b><code>₹{tot_rs:+,.0f}</code></b>",
+            f"• <b>Split (Trade #1 vs #2):</b> <code>₹{t1_rs:+,.0f}</code> ({len(t1_closed)}) | <code>₹{t2_rs:+,.0f}</code> ({len(t2_closed)})",
             f"• <b>Avg Peak MFE / Worst MAE:</b> <code>+{avg_mfe:.1f}%</code> / <code>{avg_mae:.1f}%</code>",
         ])
 
@@ -821,7 +845,7 @@ def run_all() -> None:
 
     state = load_state(today.isoformat())
 
-    # 1. Scan new breakout entries during 10:20 - 13:00 IST for both NIFTY & BANKNIFTY
+    # 1. Scan new breakout entries during 10:20 - 14:15 IST (up to 1 CE + 1 PE per index)
     if SCAN_START <= cur_t <= SCAN_END:
         for idx_code, cfg in INDICES.items():
             scan_index_entry(idx_code, cfg, state, now, today)
