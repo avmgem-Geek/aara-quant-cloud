@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: aara-quant-scanners
+  cancel-in-progress: false
+
 jobs:
   argon-d35-scanner:
     runs-on: ubuntu-latest
@@ -33,6 +37,7 @@ jobs:
           git diff --staged --quiet || (git commit -m "Update argon cycle state" && git pull --rebase && git push)
 
   gjr2-breakout-scanner:
+    needs: argon-d35-scanner
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
